@@ -15,8 +15,15 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 from autodl_research_pilot.autodl_api import (  # noqa: E402
     AutoDLClient,
     AutoDLError,
+    ENTERPRISE_CONTAINER_EVENT_LIST_PATH,
+    ENTERPRISE_CONTAINER_LIST_PATH,
+    ENTERPRISE_DEPLOYMENT_LIST_PATH,
+    ENTERPRISE_DEPLOYMENT_OPERATE_PATH,
+    ENTERPRISE_DEPLOYMENT_PATH,
     ENTERPRISE_GPU_STOCK_PATH,
+    ENTERPRISE_PRIVATE_IMAGE_LIST_PATH,
     PRO_CREATE_PATH,
+    PRO_IMAGE_SAVE_PATH,
     PRO_LIST_PATH,
     PRO_POWER_OFF_PATH,
     PRO_POWER_ON_PATH,
@@ -108,7 +115,7 @@ class AutoDLClientTests(unittest.TestCase):
         self.assertEqual(client.get_payload_mode, "query")
 
     def test_endpoint_methods_paths_and_bodies(self) -> None:
-        transport = RecordingTransport([success(None) for _ in range(9)])
+        transport = RecordingTransport([success(None) for _ in range(17)])
         client = AutoDLClient("TOKEN", base_url="https://api.test", transport=transport)
 
         client.pro_list_instances(2, 25)
@@ -119,7 +126,38 @@ class AutoDLClientTests(unittest.TestCase):
         client.pro_power_off("pro-one", confirm=True)
         client.pro_release_instance("pro-one", confirm=True)
         client.pro_list_private_images(3, 5)
+        client.pro_save_image("pro-one", "research-env", confirm=True)
         client.enterprise_gpu_stock({"region_sign": "westDC2", "gpu_name_set": ["RTX 5090"]})
+        client.enterprise_list_private_images(4, 20, offset=60)
+        client.enterprise_list_deployments(
+            2,
+            30,
+            name="research-job",
+            status="running",
+            deployment_uuid="deployment-one",
+        )
+        client.enterprise_list_containers(
+            {
+                "deployment_uuid": "deployment-one",
+                "status": ["running"],
+                "page_index": 1,
+                "page_size": 10,
+            }
+        )
+        client.enterprise_list_container_events(
+            {
+                "deployment_uuid": "deployment-one",
+                "page_index": 1,
+                "page_size": 10,
+                "offset": 0,
+            }
+        )
+        client.enterprise_create_deployment(
+            {"name": "research-job", "deployment_type": "Container"},
+            confirm=True,
+        )
+        client.enterprise_stop_deployment("deployment-one", confirm=True)
+        client.enterprise_delete_deployment("deployment-one", confirm=True)
 
         expected = [
             ("POST", PRO_LIST_PATH, {"page_index": 2, "page_size": 25}),
@@ -136,8 +174,64 @@ class AutoDLClientTests(unittest.TestCase):
             ("POST", PRO_PRIVATE_IMAGE_LIST_PATH, {"page_index": 3, "page_size": 5}),
             (
                 "POST",
+                PRO_IMAGE_SAVE_PATH,
+                {"instance_uuid": "pro-one", "image_name": "research-env"},
+            ),
+            (
+                "POST",
                 ENTERPRISE_GPU_STOCK_PATH,
                 {"region_sign": "westDC2", "gpu_name_set": ["RTX 5090"]},
+            ),
+            (
+                "POST",
+                ENTERPRISE_PRIVATE_IMAGE_LIST_PATH,
+                {"page_index": 4, "page_size": 20, "offset": 60},
+            ),
+            (
+                "POST",
+                ENTERPRISE_DEPLOYMENT_LIST_PATH,
+                {
+                    "page_index": 2,
+                    "page_size": 30,
+                    "name": "research-job",
+                    "status": "running",
+                    "deployment_uuid": "deployment-one",
+                },
+            ),
+            (
+                "POST",
+                ENTERPRISE_CONTAINER_LIST_PATH,
+                {
+                    "deployment_uuid": "deployment-one",
+                    "status": ["running"],
+                    "page_index": 1,
+                    "page_size": 10,
+                },
+            ),
+            (
+                "POST",
+                ENTERPRISE_CONTAINER_EVENT_LIST_PATH,
+                {
+                    "deployment_uuid": "deployment-one",
+                    "page_index": 1,
+                    "page_size": 10,
+                    "offset": 0,
+                },
+            ),
+            (
+                "POST",
+                ENTERPRISE_DEPLOYMENT_PATH,
+                {"name": "research-job", "deployment_type": "Container"},
+            ),
+            (
+                "PUT",
+                ENTERPRISE_DEPLOYMENT_OPERATE_PATH,
+                {"deployment_uuid": "deployment-one", "operate": "stop"},
+            ),
+            (
+                "DELETE",
+                ENTERPRISE_DEPLOYMENT_PATH,
+                {"deployment_uuid": "deployment-one"},
             ),
         ]
         observed = [
@@ -155,16 +249,37 @@ class AutoDLClientTests(unittest.TestCase):
                 client.pro_power_on("pro-one"),
                 client.pro_power_off("pro-one"),
                 client.pro_release_instance("pro-one"),
+                client.pro_save_image("pro-one", "research-env"),
+                client.enterprise_create_deployment(
+                    {"name": "research-job", "deployment_type": "Container"}
+                ),
+                client.enterprise_stop_deployment("deployment-one"),
+                client.enterprise_delete_deployment("deployment-one"),
             ]
 
         self.assertEqual(transport.calls, [])
-        for preview in previews:
+        expected_methods = [
+            "POST",
+            "POST",
+            "POST",
+            "POST",
+            "POST",
+            "POST",
+            "PUT",
+            "DELETE",
+        ]
+        for preview, expected_method in zip(previews, expected_methods, strict=True):
             self.assertTrue(preview["preview"])
             self.assertFalse(preview["executed"])
             self.assertTrue(preview["confirmation_required"])
-            self.assertEqual(preview["method"], "POST")
+            self.assertEqual(preview["method"], expected_method)
             self.assertNotIn("Authorization", preview)
         self.assertEqual(previews[0]["body"]["token"], REDACTED)
+        self.assertEqual(previews[-2]["path"], ENTERPRISE_DEPLOYMENT_OPERATE_PATH)
+        self.assertEqual(
+            previews[-2]["body"],
+            {"deployment_uuid": "deployment-one", "operate": "stop"},
+        )
 
     def test_query_mode_is_available_but_json_body_is_default(self) -> None:
         transport = RecordingTransport([success({"status": "running"}), success({"uuid": "pro-one"})])
@@ -183,6 +298,20 @@ class AutoDLClientTests(unittest.TestCase):
         second_query = parse_qs(urlsplit(transport.calls[1][0].full_url).query)
         self.assertEqual(first_query, {"instance_uuid": ["pro one"]})
         self.assertEqual(second_query, {"instance_uuid": ["pro/two"]})
+
+    def test_container_price_uses_its_documented_milli_cny_unit(self) -> None:
+        transport = RecordingTransport(
+            [success({"list": [{"uuid": "container-1", "price": 2350}]})]
+        )
+        client = AutoDLClient("TOKEN", transport=transport)
+
+        result = client.enterprise_list_containers(
+            {"deployment_uuid": "deployment-one", "page_index": 1, "page_size": 10}
+        )
+
+        self.assertEqual(result["list"][0]["price"], 2350)
+        self.assertEqual(result["list"][0]["price_cny"], 2.35)
+        self.assertEqual(result["list"][0]["price_unit"], "milli-CNY per hour")
 
     def test_api_error_keeps_code_message_and_request_id_without_token(self) -> None:
         token = "developer-secret"
@@ -230,9 +359,10 @@ class AutoDLClientTests(unittest.TestCase):
         self.assertEqual(safe["connection"]["nodes"][0]["ssh_password"], REDACTED)
         self.assertEqual(safe["API-TOKEN"], REDACTED)
         self.assertEqual(safe["connection"]["nodes"][0]["host"], "example")
-        self.assertEqual(safe["payg_price_cny"], 1.25)
-        self.assertEqual(safe["origin_pay_price_cny"], 2.0)
-        self.assertEqual(safe["price_unit"], "milli-CNY per hour")
+        self.assertEqual(safe["payg_price"], 1250)
+        self.assertEqual(safe["origin_pay_price"], 2000)
+        self.assertNotIn("payg_price_cny", safe)
+        self.assertNotIn("price_unit", safe)
         self.assertEqual(revealed["root_password"], "root-secret")
         self.assertEqual(revealed["connection"]["jupyter_token"], "jupyter-secret")
 

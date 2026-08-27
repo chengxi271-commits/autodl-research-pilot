@@ -3,7 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>Let Codex choose when to rent an AutoDL GPU, which GPU to use, and what the run is likely to cost.</strong>
+  <strong>API-first AutoDL scheduling for research agents.</strong><br>
+  Live stock in, a price-bounded GPU plan out, human approval before the meter starts.
 </p>
 
 <p align="center">
@@ -18,232 +19,193 @@
 
 # AutoDL Research Pilot
 
-AutoDL Research Pilot is a Codex plugin and Python CLI for planning research GPU runs on AutoDL. Give it a workload, a set of available compute options, and your budget or deadline. It compares local GPUs, existing instances, and new rentals, then returns a recommendation with Pareto alternatives, expected and conservative time/cost estimates, and an AutoDL request preview.
+AutoDL Research Pilot gives Codex a practical way to answer two questions: **should this experiment rent a GPU now, and which available GPU is worth renting?**
 
-Hourly price is often a poor proxy for experiment cost. Setup time, data transfer, multi-GPU scaling, and workload-specific throughput can make a faster, more expensive GPU the better deal. Research Pilot puts those factors in one plan and leaves the rental decision with the researcher.
+The Enterprise Elastic workflow begins with the official AutoDL API. It reads the account balance and GPU stock filtered by region, CUDA, CPU, RAM, and price; deployments and private images are added when the token can access them. The scheduler joins that live state with workload-specific throughput evidence, compares total completion time and total cost, and builds an exact `Container` deployment request. The request stays local until a researcher approves it.
 
-## Highlights
+A high hourly rate is not automatically expensive. If a faster GPU cuts a 30-hour run to eight hours, it may finish sooner and cost less overall. Conversely, a top-end GPU can spend most of its time waiting on a DataLoader. Research Pilot models the run rather than ranking product names.
 
-- **One comparison across local and rented compute.** Local GPUs, existing instances, and AutoDL offers share the same scheduling model.
-- **Workload-aware estimates.** Runtime predictions use measured or estimated performance on the same workload, plus setup, transfer, queue time, and multi-GPU efficiency.
-- **Hard research constraints.** Memory, inventory, GPU count, budget, and deadline are checked before ranking; new rentals also require the project to be ready to run.
-- **Expected and conservative views.** Lower-confidence inputs receive a wider heuristic allowance for time and cost.
-- **Four scheduling profiles.** Choose `economy`, `balanced`, `time`, or custom cost/time weights.
-- **Human approval at the point of purchase.** Instance creation, power-off, and release preview the request by default; the researcher reruns the command with `--confirm` after review.
-- **CLI, MCP, and Codex Skill.** Planning entry points share one scheduler, while account and lifecycle tools use the AutoDL client directly.
+## What it does
 
-## Quick start
+- **Uses the official API as the control plane.** Enterprise discovery, planning, deployment creation, listing, stopping, and deletion are first-class CLI and MCP operations.
+- **Makes availability executable.** Stock is queried under the same region, CUDA, CPU/RAM, GPU-model, and `price_to` filters that are placed in the deployment.
+- **Optimizes the whole run.** Runtime, setup, transfer, queueing, workload throughput, uncertainty, and known fixed costs feed one cost/time Pareto comparison.
+- **Understands research constraints.** VRAM, budget, deadline, inventory, and run readiness are hard filters. Model, data, precision, seeds, batch semantics, and evaluation do not silently change to fit a cheaper card.
+- **Offers clear preferences.** `economy` minimizes conservative total cost; `time` minimizes completion time within budget; `balanced` chooses a middle point; `custom` accepts your own weights.
+- **Keeps paid actions reviewable.** Mutations are request previews by default. A confirmed Elastic create rechecks wallet capacity, duplicate run names, private-image access/presence, the full candidate inventory, and the deadline immediately before the API call.
+- **Ships as a CLI, MCP server, and Codex Skill.** The Skill also covers GPU diagnosis, storage, images, foreground commands, checkpointing, and the Pro/Elastic lifecycle difference.
 
-### Windows PowerShell
+## Quick start: Enterprise Elastic
 
-```powershell
-git clone https://github.com/chengxi271-commits/autodl-research-pilot.git
-cd autodl-research-pilot
-
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[mcp]"
-
-autodl-pilot plan --project examples/project.toml --offers examples/offers.toml --profile balanced --output example.plan.json
-autodl-pilot apply-plan --plan example.plan.json
-```
-
-### Linux / macOS
+### Install
 
 ```bash
 git clone https://github.com/chengxi271-commits/autodl-research-pilot.git
 cd autodl-research-pilot
-
 python -m venv .venv
-source .venv/bin/activate
-python -m pip install -e ".[mcp]"
-
-autodl-pilot plan --project examples/project.toml --offers examples/offers.toml --profile balanced --output example.plan.json
-autodl-pilot apply-plan --plan example.plan.json
 ```
 
-The bundled example runs entirely offline. Its offers are illustrative, so the generated plan can be inspected but cannot be used to create a paid instance.
-
-## Scheduling for total cost and completion time
-
-The example describes a 30-hour reference workload that needs at least 24 GB of VRAM, must finish within 30 hours, and has a ¥140 budget. Under the `balanced` profile, the two-GPU fast option wins despite having the highest hourly price:
-
-| Candidate | Conservative time | Modeled cost | Outcome |
-|---|---:|---:|---|
-| Local 16 GB GPU | 51.56 h | ¥0.00 | Rejected: memory and deadline |
-| 1 × fast 32 GB GPU | 24.82 h | ¥99.28 | Pareto alternative |
-| 2 × balanced 48 GB GPU | 22.26 h | ¥106.87 | Pareto alternative |
-| **2 × fast 32 GB GPU** | **14.51 h** | **¥116.12** | **Selected** |
-
-The selected run is expected to finish in 11.69 hours for ¥93.49. The conservative estimate expands that to 14.51 hours and ¥116.12 to account for uncertainty. Both numbers remain visible in the plan.
-
-## How selection works
-
-### 1. Describe the run
-
-The project file captures the scientific workload and its operating limits: reference runtime, minimum VRAM, useful GPU count, scaling efficiency, budget, deadline, and readiness state. Model, data, seed, precision, batch semantics, and evaluation settings remain fixed while compute options are compared.
-
-### 2. Add compute options
-
-Each offer records the resource type, GPU model, VRAM, hourly price, availability, setup and transfer time, and a performance factor relative to the reference workload. Short workload-specific trials are the best source for `performance_factor`; peak FLOPS are rarely a reliable substitute.
-
-### 3. Pick a profile
-
-Candidates that miss a hard constraint are reported with a reason. Feasible candidates form a cost/time Pareto frontier, and the selected profile chooses one point from it.
-
-| Profile | Preference |
-|---|---|
-| `economy` | Lowest modeled cost, with time as the tie-breaker |
-| `balanced` | Cost/time trade-off with default weights 45% / 55% |
-| `time` | Shortest completion time within budget |
-| `custom` | User-supplied normalized cost/time weights |
-
-The full model is documented in [Decision Policy](skills/autodl-research-pilot/references/decision-policy.md) and [Design](docs/DESIGN.md).
-
-## From a plan to a live instance
-
-### 1. Prepare current inputs
-
-Copy the example files and replace the workload, image, region, and offer fields with values for the real run. Personal Pro API users currently supply pre-allocation prices from the AutoDL console; the public Pro API does not expose a live price catalog.
-
-The CLI and MCP server read the token from the environment:
+Windows PowerShell:
 
 ```powershell
-# Windows PowerShell
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[mcp]"
 $env:AUTODL_TOKEN = "YOUR_TOKEN"
 ```
 
+Linux / macOS:
+
 ```bash
-# Linux/macOS
-export AUTODL_TOKEN="YOUR_TOKEN"
+source .venv/bin/activate
+python -m pip install -e '.[mcp]'
+export AUTODL_TOKEN='YOUR_TOKEN'
 ```
 
-You can query account-side data before planning:
+Keep the token in the process environment. The project never needs it in TOML, JSON, a command argument, or source control.
+
+### Describe this run
+
+Copy the Enterprise examples and replace the image, command, regions, resource bounds, workload performance factors, and price ceilings:
 
 ```bash
-autodl-pilot doctor --live
+cp examples/elastic.project.toml my-run.project.toml
+cp examples/elastic.catalog.toml my-run.catalog.toml
+```
+
+The catalog is deliberately small. It lists the GPU profiles you are prepared to use, not every GPU AutoDL has ever offered. Set `image_source` to `private` for an account image or `public` for a UUID from AutoDL's API appendix. When `dc_list` spans regions, prepare the input and output storage in every listed region or narrow the list to the prepared one. Each `performance_factor` should come from the same workload or a clearly labeled estimate; each `price_ceiling_cny` is your maximum acceptable hourly price, not a claimed market quote.
+
+### Discover, plan, preview
+
+```bash
+autodl-pilot discover --catalog my-run.catalog.toml --output live-context.json
+
+autodl-pilot live-plan --project my-run.project.toml --catalog my-run.catalog.toml --profile balanced --output run.plan.json
+
+autodl-pilot apply-live-plan --plan run.plan.json
+```
+
+`live-plan` performs fresh discovery by default, so the separate `discover` command is optional. It is useful when you want to inspect what the API returned or freeze one read-only snapshot for discussion.
+
+The preview contains the unique run name, exact GPU, available regions, image and source, foreground command, CPU/RAM range, and price ceiling. It makes no mutation call. Check `selected.execution_ready`; if it is false, `selected.needs_input` names the missing account access, image, or research gate. After reviewing an execution-ready request:
+
+```bash
+autodl-pilot apply-live-plan --plan run.plan.json --confirm
+```
+
+Confirmation reads wallet, active deployments with the same run name, the selected private image, and every catalog stock filter again. It checks that the conservative runtime still fits the frozen deadline, then calls `POST /api/v1/dev/deployment`. If the selected profile disappears or a previously unavailable candidate appears, it returns to planning instead of creating from a stale ranking or substituting an unapproved GPU.
+
+## How the decision works
+
+For GPU profile `g`, the scheduler starts from a reference runtime and estimates:
+
+```text
+compute time = reference runtime / workload performance factor
+total time   = queue + setup + transfer + compute time
+total cost   = fixed cost + billed time × hourly price ceiling × GPU count
+```
+
+Lower-confidence performance evidence expands the conservative time and cost. Candidates that miss a hard constraint never reach profile scoring. The survivors form a Pareto frontier: no frontier candidate is both slower and more expensive than another.
+
+| Profile | Selection rule |
+|---|---|
+| `economy` | Lowest conservative total cost; time breaks ties |
+| `balanced` | Cost/time regret, default weights 45% / 55% |
+| `time` | Shortest conservative completion time within budget |
+| `custom` | Normalized weights from the project policy |
+
+The API stock response reports idle card counts, not precise prices or benchmark speed. Research Pilot therefore keeps these facts separate:
+
+1. AutoDL stock proves current availability under a price band.
+2. The catalog records VRAM and workload performance evidence.
+3. Elastic `price_to` caps what the deployment may accept; the planner uses that cap for a conservative bill.
+
+The current live planner intentionally creates one-GPU `Container` deployments. AutoDL documents stock as a single-card query and warns that two idle cards may live on different hosts. Multi-GPU scheduling should follow a same-workload scaling test and explicit same-host evidence rather than an optimistic inventory sum.
+
+## Making the GPU choice smarter
+
+AutoDL's official performance table is a useful prior, but its runs are single-card, use synthetic in-memory input, and omit CPU preprocessing and additional I/O. Prefer a short slice of the real model, precision, batch semantics, and data pipeline.
+
+The bundled Skill follows a simple bottleneck rule:
+
+- GPU at 0%: check device use and framework/CUDA compatibility.
+- GPU steady above roughly 90%: a faster GPU or measured single-host multi-GPU run may help.
+- GPU low or oscillating: inspect CPU, DataLoader workers, storage, and synchronization first.
+- CUDA OOM: check stale processes and batch size 1 before deciding on larger VRAM.
+- Process killed near the RAM limit: request more container memory, not more VRAM.
+
+After a comparable successful run, feed its compute time, setup/transfer overhead, actual container rate, and measured bottleneck back into the matching catalog profile. That workload history, rather than a generic benchmark table, makes later choices improve.
+
+It also treats storage as part of scheduling. Hot data belongs on `/root/autodl-tmp`; durable checkpoints and results belong on persistent storage such as `/root/autodl-fs` before an Elastic command exits. See the [AutoDL field guide](skills/autodl-research-pilot/references/autodl-field-guide.md) for the source-linked operating rules.
+
+## Personal Pro accounts
+
+The official Pro API can read wallet, instances, status, snapshots, and private images, and can create, power on/off, and release instances. It does **not** publish a pre-allocation market catalog or stock endpoint. For a new Pro rental, use a fresh console quote with the offline planner:
+
+```bash
 autodl-pilot api wallet
-autodl-pilot api images
 autodl-pilot api instances
+autodl-pilot api images
+autodl-pilot plan --project project.toml --offers current-offers.toml --output pro.plan.json
+autodl-pilot apply-plan --plan pro.plan.json
 ```
 
-### 2. Plan and review
+The current Pro snapshot documentation exposes raw `payg_price` fields without declaring their unit, so the client preserves them raw. Verify the allocated price in the console before a long run. Pro API creation is pay-as-you-go, accepts one to four GPUs, and exposes system-disk expansion; API power-on supports GPU mode, not the console's no-card mode.
+
+The original offline example remains useful for testing the scheduler without a token:
 
 ```bash
-autodl-pilot plan --project live.project.toml --offers live.offers.toml --output live.plan.json
-autodl-pilot apply-plan --plan live.plan.json
+autodl-pilot plan --project examples/project.toml --offers examples/offers.toml --profile balanced
 ```
 
-The second command prints the create request without sending it. Review the GPU, count, image, region, command, estimated cost, and deadline. If the plan still matches the run you want, rerun it with confirmation:
+Its prices are fixtures and cannot pass the current-quote execution gate.
+
+## Operating a deployment
 
 ```bash
-autodl-pilot apply-plan --plan live.plan.json --confirm
+autodl-pilot api deployments
+autodl-pilot api containers --payload '{"deployment_uuid":"DEPLOYMENT_UUID","page_index":1,"page_size":10}'
+autodl-pilot api events --payload '{"deployment_uuid":"DEPLOYMENT_UUID","page_index":1,"page_size":10,"offset":0}'
+
+autodl-pilot deployment-stop DEPLOYMENT_UUID
+autodl-pilot deployment-stop DEPLOYMENT_UUID --confirm
+
+autodl-pilot deployment-delete DEPLOYMENT_UUID
+autodl-pilot deployment-delete DEPLOYMENT_UUID --confirm
 ```
 
-After creation, read the allocated instance snapshot to check the current hourly price, then run the experiment and stop billing when the run ends:
+Elastic training should run in the foreground: when `cmd` exits, the container stops. A background `python train.py &` can leave billing and lifecycle behavior disconnected from the research job. Local data is not persistent after stop: without reuse it is released immediately; a reuse cache may retain leftovers but is neither guaranteed storage nor a restartable container. `cmd_before_shutdown` has only a five-second window, so checkpoint persistence belongs in the training command itself.
 
-```bash
-autodl-pilot api snapshot INSTANCE_UUID
-autodl-pilot api status INSTANCE_UUID
-autodl-pilot power-off INSTANCE_UUID
-autodl-pilot power-off INSTANCE_UUID --confirm
-autodl-pilot release INSTANCE_UUID
-autodl-pilot release INSTANCE_UUID --confirm
-```
+For Pro long runs launched over SSH, use `screen`, `tmux`, or a Jupyter terminal and write logs to a named file. Retrieve and verify results before `release`; stopping compute and deleting recoverable state are separate decisions.
 
-Commands without `--confirm` are previews. The CLI does not store approval state, so the preview-then-confirm sequence is carried by the researcher or the Codex Skill. `release` deletes the instance and is normally used after results and checkpoints have been retrieved.
-
-## Configuration
-
-A minimal workload looks like this:
-
-```toml
-[project]
-name = "paper-ablation"
-reference_runtime_hours = 30
-prediction_confidence = 0.75
-min_vram_gb = 24
-max_gpus = 2
-scaling_efficiency = 0.82
-budget_cny = 140
-deadline_hours = 30
-profile = "balanced"
-
-image_uuid = "IMAGE_UUID"
-cuda_v_from = 118
-expand_system_disk_by_gb = 20
-data_center_list = ["REGION"]
-stop_policy = "Power off after completion, failure, or deadline"
-
-[project.admission]
-scientific_go = true
-smoke_passed = true
-data_ready = true
-environment_ready = true
-checkpoint_ready = true
-```
-
-And one rental candidate:
-
-```toml
-[[offers]]
-id = "autodl-candidate"
-name = "Current AutoDL quote"
-kind = "rent"
-provider = "autodl"
-gpu_model = "GPU_MODEL"
-gpu_spec_uuid = "GPU_SPEC_UUID"
-vram_gb = 48
-available_gpus = 2
-price_per_gpu_hour = 2.40
-performance_factor = 1.0
-performance_confidence = 0.8
-setup_hours = 0.3
-transfer_hours = 0.4
-multi_gpu_efficiency = 0.88
-quote_source = "current_console_quote"
-quote_is_current = true
-```
-
-See [`examples/project.toml`](examples/project.toml) and [`examples/offers.toml`](examples/offers.toml) for complete annotated files. Storage or other known charges can be added through `fixed_cost`.
-
-## Codex and MCP
-
-Installing the `mcp` extra provides tools for planning, account reads, instance inspection, and lifecycle actions. The repository also ships a Codex Skill that teaches the agent how to gather workload evidence, compare candidates, and ask for approval at the right moment.
-
-- [`.mcp.json`](.mcp.json) starts the server on Windows from the repository virtual environment.
-- [`docs/mcp.unix.json`](docs/mcp.unix.json) is the Linux/macOS manifest; copy it to `.mcp.json` before loading the local plugin on those platforms.
-- [`skills/autodl-research-pilot/SKILL.md`](skills/autodl-research-pilot/SKILL.md) contains the Codex workflow.
-
-Load the repository as a local Codex plugin, then try:
-
-> Use the current workload and AutoDL quotes to plan this experiment in balanced mode. Show the Pareto alternatives and the request preview. Wait for my approval before creating anything.
-
-## CLI at a glance
+## CLI reference
 
 | Command | Purpose |
 |---|---|
-| `autodl-pilot plan` | Compare candidates and write a plan |
-| `autodl-pilot doctor` | Check local configuration and optional API access |
-| `autodl-pilot api ...` | Read wallet, instances, images, stock, status, or snapshots |
-| `autodl-pilot apply-plan` | Preview or create the selected rental |
-| `autodl-pilot power-on` | Preview an instance start request in v0.1 |
-| `autodl-pilot power-off` | Preview or stop an instance |
-| `autodl-pilot release` | Preview or delete an instance |
+| `discover` | Read Enterprise wallet and filtered stock, plus deployments/images when permitted |
+| `live-plan` | Discover and select a price-bounded Elastic plan |
+| `apply-live-plan` | Preview or confirm the Elastic deployment |
+| `plan` | Compare configured local, existing, and Pro candidates offline |
+| `apply-plan` | Preview or confirm a Pro create request |
+| `doctor` | Check Python, token configuration, and optional API access |
+| `api ...` | Read wallet, Pro state, Elastic stock/images/deployments/containers/events |
+| `power-on`, `power-off`, `image-save`, `release` | Preview or confirm Pro lifecycle actions |
+| `deployment-stop`, `deployment-delete` | Preview or confirm Elastic lifecycle actions |
 
-Run `autodl-pilot --help` or `autodl-pilot COMMAND --help` for the complete command reference. Normal command results and controlled errors use JSON for easy composition.
+All normal results and controlled errors are JSON. Run `autodl-pilot --help` for arguments.
 
-## Current status
+## Codex and MCP
 
-Version `0.1.0` covers scheduling and AutoDL Pro lifecycle control. Current limitations:
+Install the `mcp` extra and load this repository as a local Codex plugin. [`.mcp.json`](.mcp.json) targets Windows; [`docs/mcp.unix.json`](docs/mcp.unix.json) is the Unix manifest. MCP exposes the same discovery, live planning, preview, confirmation, read, and lifecycle operations as the CLI.
 
-- Personal Pro prices are user-supplied before allocation and are not price locks.
-- Budget, deadline, and stop policy are planning inputs; this release has no runtime watchdog or automatic shutdown.
-- File transfer, remote job supervision, and checkpoint retrieval are not included yet.
-- `power-on` is preview-only in the CLI and MCP in this release.
-- Modeled cost includes additional storage or service charges only when they are supplied through `fixed_cost`.
+The Codex Skill lives at [`skills/autodl-research-pilot/SKILL.md`](skills/autodl-research-pilot/SKILL.md). A useful first prompt is:
 
-AutoDL endpoint coverage and units are documented in [AutoDL API Boundaries](docs/AUTODL_API_BOUNDARIES.md). This is a community project and is not affiliated with AutoDL.
+> Use the AutoDL API to inspect live Elastic stock, compare my supported GPU profiles in balanced mode, and show the exact deployment preview. Wait for my approval before creating it.
+
+## Scope
+
+Version `0.2.0` implements the API-first Enterprise single-GPU `Container` path and retains Pro/offline planning. The API client is the control plane; SSH transfer, workload execution, metric collection, and checkpoint retrieval remain data-plane work coordinated by the Skill. Catalog feedback is Skill-guided rather than automatic telemetry. Runtime cost includes storage only when supplied as `fixed_cost`. Purchased Elastic duration-package balances are not modeled yet, so the estimate can overstate marginal cash cost when one applies.
+
+Endpoint and unit boundaries are documented in [AutoDL API Boundaries](docs/AUTODL_API_BOUNDARIES.md). This is a community project and is not affiliated with AutoDL.
 
 ## Development
 
@@ -251,11 +213,8 @@ AutoDL endpoint coverage and units are documented in [AutoDL API Boundaries](doc
 python -m unittest discover -s tests -v
 ```
 
-The test suite covers the scheduler, configuration, plan execution, API client, CLI, and MCP tool discovery. CI runs on Python 3.11, 3.12, and 3.13.
-
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and the [issue tracker](https://github.com/chengxi271-commits/autodl-research-pilot/issues). Prior work that informed the project is listed in [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md).
+CI runs the test suite on Python 3.11, 3.12, and 3.13. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and the [issue tracker](https://github.com/chengxi271-commits/autodl-research-pilot/issues).
 
 ## License
 
 [Apache-2.0](LICENSE)
-

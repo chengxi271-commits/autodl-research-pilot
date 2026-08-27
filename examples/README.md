@@ -1,4 +1,24 @@
-# Example
+# Examples
+
+## API-first Enterprise Elastic
+
+`elastic.project.toml` describes the research contract. `elastic.catalog.toml`
+combines the deployment template with workload-specific GPU evidence and a hard
+hourly ceiling for each profile. Set `image_source` to `private` for an account
+image or `public` for a UUID copied from AutoDL's API appendix. Replace every
+illustrative value first, then:
+
+```powershell
+autodl-pilot discover --catalog examples/elastic.catalog.toml
+autodl-pilot live-plan --project examples/elastic.project.toml --catalog examples/elastic.catalog.toml --output elastic.plan.json
+autodl-pilot apply-live-plan --plan elastic.plan.json
+```
+
+The first two commands make read-only official API calls. The third is a local
+request preview; only the same command with `--confirm` can create a deployment.
+The example performance factors and price ceilings are not current market data.
+
+## Offline scheduler
 
 The project and offers are local fixtures. They demonstrate the workflow without an AutoDL token or network request.
 

@@ -30,7 +30,14 @@ PRO_POWER_ON_PATH = "/api/v1/dev/instance/pro/power_on"
 PRO_POWER_OFF_PATH = "/api/v1/dev/instance/pro/power_off"
 PRO_RELEASE_PATH = "/api/v1/dev/instance/pro/release"
 PRO_PRIVATE_IMAGE_LIST_PATH = "/api/v1/dev/instance/pro/image/private/list"
+PRO_IMAGE_SAVE_PATH = "/api/v1/dev/instance/pro/image/save"
 ENTERPRISE_GPU_STOCK_PATH = "/api/v1/dev/machine/region/gpu_stock"
+ENTERPRISE_PRIVATE_IMAGE_LIST_PATH = "/api/v1/dev/image/private/list"
+ENTERPRISE_DEPLOYMENT_PATH = "/api/v1/dev/deployment"
+ENTERPRISE_DEPLOYMENT_LIST_PATH = "/api/v1/dev/deployment/list"
+ENTERPRISE_CONTAINER_LIST_PATH = "/api/v1/dev/deployment/container/list"
+ENTERPRISE_CONTAINER_EVENT_LIST_PATH = "/api/v1/dev/deployment/container/event/list"
+ENTERPRISE_DEPLOYMENT_OPERATE_PATH = "/api/v1/dev/deployment/operate"
 
 GetPayloadMode = Literal["json", "query"]
 Transport = Callable[[Request, float], Any]
@@ -166,7 +173,7 @@ class AutoDLClient:
         headers = {
             "Accept": "application/json",
             "Authorization": token,  # AutoDL expects the raw token, without Bearer.
-            "User-Agent": "autodl-research-pilot/0.1",
+            "User-Agent": "autodl-research-pilot/0.2",
         }
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -281,10 +288,12 @@ class AutoDLClient:
         body: Mapping[str, Any],
         *,
         confirm: bool,
+        method: str = "POST",
     ) -> Any:
+        method = method.upper()
         if confirm is not True:
-            return self._preview(operation, "POST", path, body)
-        return self._request("POST", path, body=body)
+            return self._preview(operation, method, path, body)
+        return self._request(method, path, body=body)
 
     # Read-only endpoints -------------------------------------------------
 
@@ -329,13 +338,10 @@ class AutoDLClient:
         )
         if not isinstance(value, Mapping):
             return value
-        result = dict(value)
-        result["price_unit"] = "milli-CNY per hour"
-        for field in ("payg_price", "origin_pay_price"):
-            amount = value.get(field)
-            if isinstance(amount, (int, float)) and not isinstance(amount, bool):
-                result[f"{field}_cny"] = amount / 1000
-        return result
+        # The current Pro snapshot documentation shows these raw price fields
+        # but does not declare their unit.  Preserve the API values rather than
+        # inventing a CNY conversion.
+        return dict(value)
 
     def pro_instance_status(self, instance_uuid: str) -> Any:
         return self._pro_instance_get(PRO_STATUS_PATH, instance_uuid)
@@ -349,6 +355,66 @@ class AutoDLClient:
 
     def enterprise_gpu_stock(self, payload: Mapping[str, Any]) -> Any:
         return self._request("POST", ENTERPRISE_GPU_STOCK_PATH, body=dict(payload))
+
+    def enterprise_list_private_images(
+        self,
+        page_index: int = 1,
+        page_size: int = 10,
+        *,
+        offset: int | None = None,
+    ) -> Any:
+        body: dict[str, Any] = {"page_index": page_index, "page_size": page_size}
+        if offset is not None:
+            body["offset"] = offset
+        return self._request("POST", ENTERPRISE_PRIVATE_IMAGE_LIST_PATH, body=body)
+
+    def enterprise_list_deployments(
+        self,
+        page_index: int = 1,
+        page_size: int = 10,
+        *,
+        name: str | None = None,
+        status: str | None = None,
+        deployment_uuid: str | None = None,
+    ) -> Any:
+        body: dict[str, Any] = {"page_index": page_index, "page_size": page_size}
+        for key, value in (
+            ("name", name),
+            ("status", status),
+            ("deployment_uuid", deployment_uuid),
+        ):
+            if value is not None:
+                body[key] = value
+        return self._request("POST", ENTERPRISE_DEPLOYMENT_LIST_PATH, body=body)
+
+    def enterprise_list_containers(self, payload: Mapping[str, Any]) -> Any:
+        value = self._request("POST", ENTERPRISE_CONTAINER_LIST_PATH, body=dict(payload))
+
+        def annotate(item: Any) -> Any:
+            if not isinstance(item, Mapping):
+                return item
+            result = dict(item)
+            price = item.get("price")
+            if isinstance(price, (int, float)) and not isinstance(price, bool):
+                result["price_cny"] = price / 1000
+                result["price_unit"] = "milli-CNY per hour"
+            return result
+
+        if isinstance(value, list):
+            return [annotate(item) for item in value]
+        if isinstance(value, Mapping):
+            result = dict(value)
+            if isinstance(value.get("list"), list):
+                result["list"] = [annotate(item) for item in value["list"]]
+            return result
+        return value
+
+    def enterprise_list_container_events(self, payload: Mapping[str, Any]) -> Any:
+        return self._request(
+            "POST",
+            ENTERPRISE_CONTAINER_EVENT_LIST_PATH,
+            body=dict(payload),
+        )
 
     # Confirmation-gated endpoints --------------------------------------
 
@@ -391,6 +457,62 @@ class AutoDLClient:
             confirm=confirm,
         )
 
+    def pro_save_image(
+        self,
+        instance_uuid: str,
+        image_name: str,
+        *,
+        confirm: bool = False,
+    ) -> Any:
+        return self._mutation(
+            "save Pro system disk as image",
+            PRO_IMAGE_SAVE_PATH,
+            {"instance_uuid": instance_uuid, "image_name": image_name},
+            confirm=confirm,
+        )
+
+    def enterprise_create_deployment(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        confirm: bool = False,
+    ) -> Any:
+        return self._mutation(
+            "create enterprise deployment",
+            ENTERPRISE_DEPLOYMENT_PATH,
+            dict(payload),
+            confirm=confirm,
+            method="POST",
+        )
+
+    def enterprise_stop_deployment(
+        self,
+        deployment_uuid: str,
+        *,
+        confirm: bool = False,
+    ) -> Any:
+        return self._mutation(
+            "stop enterprise deployment",
+            ENTERPRISE_DEPLOYMENT_OPERATE_PATH,
+            {"deployment_uuid": deployment_uuid, "operate": "stop"},
+            confirm=confirm,
+            method="PUT",
+        )
+
+    def enterprise_delete_deployment(
+        self,
+        deployment_uuid: str,
+        *,
+        confirm: bool = False,
+    ) -> Any:
+        return self._mutation(
+            "delete enterprise deployment",
+            ENTERPRISE_DEPLOYMENT_PATH,
+            {"deployment_uuid": deployment_uuid},
+            confirm=confirm,
+            method="DELETE",
+        )
+
     # Short aliases for CLI and MCP adapters -----------------------------
 
     list_instances = pro_list_instances
@@ -404,6 +526,7 @@ class AutoDLClient:
     release_instance = pro_release_instance
     release = pro_release_instance
     list_private_images = pro_list_private_images
+    save_image = pro_save_image
     gpu_stock = enterprise_gpu_stock
 
 
@@ -418,8 +541,15 @@ __all__ = [
     "AutodlClient",
     "AutodlError",
     "DEFAULT_BASE_URL",
+    "ENTERPRISE_CONTAINER_EVENT_LIST_PATH",
+    "ENTERPRISE_CONTAINER_LIST_PATH",
+    "ENTERPRISE_DEPLOYMENT_LIST_PATH",
+    "ENTERPRISE_DEPLOYMENT_OPERATE_PATH",
+    "ENTERPRISE_DEPLOYMENT_PATH",
     "ENTERPRISE_GPU_STOCK_PATH",
+    "ENTERPRISE_PRIVATE_IMAGE_LIST_PATH",
     "PRO_CREATE_PATH",
+    "PRO_IMAGE_SAVE_PATH",
     "PRO_LIST_PATH",
     "PRO_POWER_OFF_PATH",
     "PRO_POWER_ON_PATH",

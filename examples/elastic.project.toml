@@ -1,0 +1,22 @@
+[project]
+name = "paper-ablation"
+reference_runtime_hours = 30
+prediction_confidence = 0.75
+min_vram_gb = 24
+max_gpus = 1
+scaling_efficiency = 1.0
+budget_cny = 120
+deadline_hours = 36
+profile = "balanced"
+stop_policy = "Container command exits after results and checkpoints reach /root/autodl-fs"
+
+[project.admission]
+scientific_go = true
+smoke_passed = true
+data_ready = true
+environment_ready = true
+checkpoint_ready = true
+
+[policy]
+conservative_base_multiplier = 1.10
+low_confidence_max_multiplier = 1.50

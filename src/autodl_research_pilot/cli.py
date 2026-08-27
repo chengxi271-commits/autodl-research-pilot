@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .autodl_api import AutoDLClient
 from .config import load_offers, load_policy, load_project
+from .live import apply_live_plan, discover_live_context, plan_live
 from .plans import apply_plan, load_payload
 from .scheduler import plan as schedule_plan
 
@@ -95,6 +96,34 @@ def command_plan(args: argparse.Namespace) -> Any:
     return result
 
 
+def _write_output(value: Any, output: str | None) -> None:
+    if output:
+        Path(output).write_text(render_json(value) + "\n", encoding="utf-8")
+
+
+def command_discover(args: argparse.Namespace) -> Any:
+    result = discover_live_context(_client(args), args.catalog)
+    _write_output(result, args.output)
+    return result
+
+
+def command_live_plan(args: argparse.Namespace) -> Any:
+    context = load_payload(args.context) if args.context else None
+    result = plan_live(
+        _client(args),
+        args.project,
+        args.catalog,
+        profile=args.profile,
+        context=context,
+    )
+    _write_output(result, args.output)
+    return result
+
+
+def command_apply_live_plan(args: argparse.Namespace) -> Any:
+    return apply_live_plan(_client(args), args.plan, confirm=args.confirm)
+
+
 def command_doctor(args: argparse.Namespace) -> Any:
     token_configured = bool(os.getenv("AUTODL_TOKEN"))
     result: dict[str, Any] = {
@@ -139,6 +168,25 @@ def command_api(args: argparse.Namespace) -> Any:
     if args.api_command == "stock":
         payload = load_payload(args.payload) or {}
         return _method(client, "gpu_stock", "enterprise_gpu_stock")(payload)
+    if args.api_command == "elastic-images":
+        return _method(client, "enterprise_list_private_images")(
+            page_index=args.page_index,
+            page_size=args.page_size,
+        )
+    if args.api_command == "deployments":
+        return _method(client, "enterprise_list_deployments")(
+            page_index=args.page_index,
+            page_size=args.page_size,
+            name=args.name,
+            status=args.status,
+            deployment_uuid=args.deployment_uuid,
+        )
+    if args.api_command == "containers":
+        payload = load_payload(args.payload) or {}
+        return _method(client, "enterprise_list_containers")(payload)
+    if args.api_command == "events":
+        payload = load_payload(args.payload) or {}
+        return _method(client, "enterprise_list_container_events")(payload)
     if args.api_command == "status":
         return _method(client, "instance_status", "pro_instance_status")(
             args.instance_uuid
@@ -164,17 +212,6 @@ def command_apply_plan(args: argparse.Namespace) -> Any:
 
 
 def command_power_on(args: argparse.Namespace) -> Any:
-    if args.confirm:
-        return {
-            "action": "power_on",
-            "confirmed": False,
-            "executed": False,
-            "reason": (
-                "v0.1 Codex entry points keep power-on preview-only until an existing "
-                "instance can be rebound to a current-price bounded run plan"
-            ),
-            "instance_uuid": args.instance_uuid,
-        }
     result = _method(_client(args), "power_on", "pro_power_on")(
         args.instance_uuid,
         start_command=args.start_command,
@@ -184,6 +221,32 @@ def command_power_on(args: argparse.Namespace) -> Any:
         "action": "power_on",
         "confirmed": args.confirm,
         "instance_uuid": args.instance_uuid,
+        "result": result,
+    }
+
+
+def command_deployment_stop(args: argparse.Namespace) -> Any:
+    result = _method(_client(args), "enterprise_stop_deployment")(
+        args.deployment_uuid,
+        confirm=args.confirm,
+    )
+    return {
+        "action": "stop_elastic_deployment",
+        "confirmed": args.confirm,
+        "deployment_uuid": args.deployment_uuid,
+        "result": result,
+    }
+
+
+def command_deployment_delete(args: argparse.Namespace) -> Any:
+    result = _method(_client(args), "enterprise_delete_deployment")(
+        args.deployment_uuid,
+        confirm=args.confirm,
+    )
+    return {
+        "action": "delete_elastic_deployment",
+        "confirmed": args.confirm,
+        "deployment_uuid": args.deployment_uuid,
         "result": result,
     }
 
@@ -208,6 +271,21 @@ def command_release(args: argparse.Namespace) -> Any:
         "action": "release_instance",
         "confirmed": args.confirm,
         "instance_uuid": args.instance_uuid,
+        "result": result,
+    }
+
+
+def command_image_save(args: argparse.Namespace) -> Any:
+    result = _method(_client(args), "save_image", "pro_save_image")(
+        args.instance_uuid,
+        args.image_name,
+        confirm=args.confirm,
+    )
+    return {
+        "action": "save_pro_image",
+        "confirmed": args.confirm,
+        "instance_uuid": args.instance_uuid,
+        "image_name": args.image_name,
         "result": result,
     }
 
@@ -248,6 +326,41 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument("--output", default=None, help="also write the plan JSON here")
     plan_parser.set_defaults(handler=command_plan)
 
+    discover = sub.add_parser(
+        "discover",
+        help="read enterprise wallet, deployments, images, and filtered GPU stock",
+    )
+    discover.add_argument("--catalog", required=True, help="Elastic GPU catalog TOML")
+    discover.add_argument("--output", default=None, help="also write live context JSON here")
+    discover.set_defaults(handler=command_discover)
+
+    live_plan = sub.add_parser(
+        "live-plan",
+        help="discover live Elastic stock and select a price-bounded deployment",
+    )
+    live_plan.add_argument("--project", required=True, help="project TOML file")
+    live_plan.add_argument("--catalog", required=True, help="Elastic GPU catalog TOML")
+    live_plan.add_argument(
+        "--context",
+        default=None,
+        help="optional discover JSON to reuse instead of making fresh read calls",
+    )
+    live_plan.add_argument(
+        "--profile",
+        default=None,
+        help="scheduler profile: economy, balanced, time, or custom",
+    )
+    live_plan.add_argument("--output", default=None, help="also write the plan JSON here")
+    live_plan.set_defaults(handler=command_live_plan)
+
+    apply_live = sub.add_parser(
+        "apply-live-plan",
+        help="preview or create the selected Elastic deployment",
+    )
+    apply_live.add_argument("--plan", required=True, metavar="PLAN.json")
+    _add_confirmation(apply_live)
+    apply_live.set_defaults(handler=command_apply_live_plan)
+
     doctor = sub.add_parser("doctor", help="check local configuration")
     doctor.add_argument(
         "--live",
@@ -270,6 +383,29 @@ def build_parser() -> argparse.ArgumentParser:
         "--payload",
         required=True,
         help="JSON object or path to a JSON request payload",
+    )
+    elastic_images = api_sub.add_parser(
+        "elastic-images", help="list enterprise Elastic private images"
+    )
+    elastic_images.add_argument("--page-index", type=int, default=1)
+    elastic_images.add_argument("--page-size", type=int, default=10)
+    deployments = api_sub.add_parser("deployments", help="list Elastic deployments")
+    deployments.add_argument("--page-index", type=int, default=1)
+    deployments.add_argument("--page-size", type=int, default=10)
+    deployments.add_argument("--name", default=None)
+    deployments.add_argument("--status", default=None)
+    deployments.add_argument("--deployment-uuid", default=None)
+    containers = api_sub.add_parser("containers", help="list Elastic containers")
+    containers.add_argument(
+        "--payload",
+        required=True,
+        help="JSON object or path with deployment_uuid and paging filters",
+    )
+    events = api_sub.add_parser("events", help="list Elastic container events")
+    events.add_argument(
+        "--payload",
+        required=True,
+        help="JSON object or path with deployment_uuid, paging, and optional offset",
     )
     status = api_sub.add_parser("status", help="get one instance's current status")
     status.add_argument("instance_uuid")
@@ -314,6 +450,28 @@ def build_parser() -> argparse.ArgumentParser:
     release.add_argument("instance_uuid")
     _add_confirmation(release)
     release.set_defaults(handler=command_release)
+
+    image_save = sub.add_parser(
+        "image-save", help="preview or save a stopped Pro instance system disk as an image"
+    )
+    image_save.add_argument("instance_uuid")
+    image_save.add_argument("--name", dest="image_name", required=True)
+    _add_confirmation(image_save)
+    image_save.set_defaults(handler=command_image_save)
+
+    deployment_stop = sub.add_parser(
+        "deployment-stop", help="preview or stop an Elastic deployment"
+    )
+    deployment_stop.add_argument("deployment_uuid")
+    _add_confirmation(deployment_stop)
+    deployment_stop.set_defaults(handler=command_deployment_stop)
+
+    deployment_delete = sub.add_parser(
+        "deployment-delete", help="preview or delete an Elastic deployment"
+    )
+    deployment_delete.add_argument("deployment_uuid")
+    _add_confirmation(deployment_delete)
+    deployment_delete.set_defaults(handler=command_deployment_delete)
 
     return parser
 

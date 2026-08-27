@@ -1,0 +1,47 @@
+# Enterprise Elastic template. Replace image, command, regions, resource
+# bounds, workload factors, and price ceilings before creating a deployment.
+
+[elastic]
+name = "paper-ablation-RUN_ID" # replace RUN_ID for each new deployment
+deployment_type = "Container"
+dc_list = ["westDC2"]
+image_uuid = "IMAGE_UUID"
+image_source = "private" # use "public" for a UUID copied from the API appendix
+cmd = "bash /root/autodl-fs/paper-ablation/run.sh"
+cuda_v_from = 118
+cuda_v_to = 128
+cpu_num_from = 8
+cpu_num_to = 32
+memory_size_from = 32
+memory_size_to = 128
+price_from_cny = 0.1
+reuse_container = false
+page_size = 10
+setup_hours = 0.25
+transfer_hours = 0.25
+
+# These are workload profiles, not generic GPU rankings. Replace the factors
+# with a short run of the same model, precision, batch semantics, and data path.
+[[gpu_profiles]]
+profile_id = "value-24gb"
+gpu_name = "RTX 3090"
+vram_gb = 24
+performance_factor = 1.0
+performance_confidence = 0.75
+price_ceiling_cny = 2.0
+
+[[gpu_profiles]]
+profile_id = "fast-24gb"
+gpu_name = "RTX 4090"
+vram_gb = 24
+performance_factor = 1.75
+performance_confidence = 0.75
+price_ceiling_cny = 3.5
+
+[[gpu_profiles]]
+profile_id = "large-48gb"
+gpu_name = "vGPU-48GB"
+vram_gb = 48
+performance_factor = 1.35
+performance_confidence = 0.60
+price_ceiling_cny = 4.0

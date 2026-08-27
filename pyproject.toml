@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autodl-research-pilot"
-version = "0.1.0"
-description = "Human-approved, evidence-aware AutoDL GPU scheduling for Codex research workflows."
+version = "0.2.0"
+description = "API-first, human-approved AutoDL GPU scheduling for Codex research workflows."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"

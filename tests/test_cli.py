@@ -102,6 +102,65 @@ performance_confidence = 1
         self.assertEqual(json.loads(stdout.getvalue())["status"], "selected")
 
     @patch("autodl_research_pilot.cli.AutoDLClient")
+    @patch("autodl_research_pilot.cli.discover_live_context")
+    def test_discover_is_api_first_and_can_write_context(self, discover, client_type):
+        discover.return_value = {"observed_at": "now", "stock_checks": []}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "context.json"
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                exit_code = cli.main(
+                    ["discover", "--catalog", "catalog.toml", "--output", str(output)]
+                )
+
+            self.assertEqual(
+                json.loads(output.read_text(encoding="utf-8")), discover.return_value
+            )
+        self.assertEqual(exit_code, 0)
+        discover.assert_called_once_with(client_type.return_value, "catalog.toml")
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
+    @patch("autodl_research_pilot.cli.plan_live")
+    def test_live_plan_uses_api_client_and_catalog(self, plan_live, client_type):
+        plan_live.return_value = {"status": "selected", "selected": {"offer_id": "fast"}}
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(
+                [
+                    "live-plan",
+                    "--project",
+                    "project.toml",
+                    "--catalog",
+                    "catalog.toml",
+                    "--profile",
+                    "time",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        plan_live.assert_called_once_with(
+            client_type.return_value,
+            "project.toml",
+            "catalog.toml",
+            profile="time",
+            context=None,
+        )
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
+    @patch("autodl_research_pilot.cli.apply_live_plan")
+    def test_apply_live_plan_is_preview_by_default(self, apply_live, client_type):
+        apply_live.return_value = {"preview": True, "executed": False}
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(["apply-live-plan", "--plan", "plan.json"])
+
+        self.assertEqual(exit_code, 0)
+        apply_live.assert_called_once_with(
+            client_type.return_value, "plan.json", confirm=False
+        )
+        self.assertTrue(json.loads(stdout.getvalue())["preview"])
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
     def test_power_off_is_preview_by_default(self, client_type):
         client = client_type.return_value
         client.power_off.return_value = {
@@ -132,14 +191,17 @@ performance_confidence = 1
         self.assertTrue(json.loads(stdout.getvalue())["confirmed"])
 
     @patch("autodl_research_pilot.cli.AutoDLClient")
-    def test_power_on_confirm_is_blocked_without_bounded_plan(self, client_type):
+    def test_power_on_executes_only_with_confirm(self, client_type):
+        client_type.return_value.power_on.return_value = {"status": "powering_on"}
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             exit_code = cli.main(["power-on", "instance-2", "--confirm"])
 
         self.assertEqual(exit_code, 0)
-        self.assertFalse(json.loads(stdout.getvalue())["executed"])
-        client_type.return_value.power_on.assert_not_called()
+        self.assertTrue(json.loads(stdout.getvalue())["confirmed"])
+        client_type.return_value.power_on.assert_called_once_with(
+            "instance-2", start_command=None, confirm=True
+        )
 
     @patch("autodl_research_pilot.cli.AutoDLClient")
     def test_api_status_is_read_only(self, client_type):
@@ -151,6 +213,61 @@ performance_confidence = 1
         self.assertEqual(exit_code, 0)
         client_type.return_value.instance_status.assert_called_once_with("instance-3")
         self.assertEqual(json.loads(stdout.getvalue()), {"status": "running"})
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
+    def test_api_deployments_uses_enterprise_endpoint(self, client_type):
+        client_type.return_value.enterprise_list_deployments.return_value = {"list": []}
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(
+                [
+                    "api",
+                    "deployments",
+                    "--status",
+                    "running",
+                    "--deployment-uuid",
+                    "deployment-1",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        client_type.return_value.enterprise_list_deployments.assert_called_once_with(
+            page_index=1,
+            page_size=10,
+            name=None,
+            status="running",
+            deployment_uuid="deployment-1",
+        )
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
+    def test_deployment_stop_is_preview_by_default(self, client_type):
+        client_type.return_value.enterprise_stop_deployment.return_value = {
+            "preview": True
+        }
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(["deployment-stop", "deployment-1"])
+
+        self.assertEqual(exit_code, 0)
+        client_type.return_value.enterprise_stop_deployment.assert_called_once_with(
+            "deployment-1", confirm=False
+        )
+        self.assertTrue(json.loads(stdout.getvalue())["result"]["preview"])
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
+    def test_image_save_is_preview_by_default(self, client_type):
+        client_type.return_value.save_image.return_value = {"preview": True}
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(
+                ["image-save", "instance-1", "--name", "research-env"]
+            )
+
+        self.assertEqual(exit_code, 0)
+        client_type.return_value.save_image.assert_called_once_with(
+            "instance-1", "research-env", confirm=False
+        )
+        self.assertTrue(json.loads(stdout.getvalue())["result"]["preview"])
 
     @patch("autodl_research_pilot.cli.AutoDLClient")
     def test_client_error_is_stable_json_on_stderr(self, client_type):
@@ -554,16 +671,26 @@ class McpAdapterTests(unittest.TestCase):
             set(server.tools),
             {
                 "plan",
+                "discover",
+                "live_plan",
                 "wallet",
                 "instances",
                 "images",
                 "stock",
+                "elastic_images",
+                "deployments",
+                "containers",
+                "events",
                 "status",
                 "snapshot",
                 "create_from_plan",
+                "create_deployment_from_plan",
                 "power_on",
                 "power_off",
                 "release",
+                "save_image",
+                "stop_deployment",
+                "delete_deployment",
             },
         )
         result = server.tools["power_off"]("instance-4")

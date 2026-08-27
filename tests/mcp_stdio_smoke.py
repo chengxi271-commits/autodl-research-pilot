@@ -11,16 +11,26 @@ from mcp.client.stdio import stdio_client
 
 EXPECTED = {
     "plan",
+    "discover",
+    "live_plan",
     "wallet",
     "instances",
     "images",
     "stock",
+    "elastic_images",
+    "deployments",
+    "containers",
+    "events",
     "status",
     "snapshot",
     "create_from_plan",
+    "create_deployment_from_plan",
     "power_on",
     "power_off",
     "release",
+    "save_image",
+    "stop_deployment",
+    "delete_deployment",
 }
 
 
@@ -36,12 +46,12 @@ async def main() -> None:
             actual = {tool.name for tool in listed.tools}
             if actual != EXPECTED:
                 raise AssertionError(f"MCP tools differ: {sorted(actual)}")
-            blocked = await session.call_tool(
+            preview = await session.call_tool(
                 "power_on",
-                {"instance_uuid": "pro-fixture", "confirm": True},
+                {"instance_uuid": "pro-fixture", "confirm": False},
             )
-            if blocked.isError:
-                raise AssertionError("preview-only power_on returned an MCP error")
+            if preview.isError:
+                raise AssertionError("power_on preview returned an MCP error")
 
 
 if __name__ == "__main__":

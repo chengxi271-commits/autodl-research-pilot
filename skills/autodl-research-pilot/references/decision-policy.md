@@ -2,7 +2,7 @@
 
 ## Hard constraints first
 
-Reject a candidate before scoring when it misses minimum VRAM, GPU count, current availability, the conservative budget ceiling, or the conservative deadline. Version 0.1 assumes each input offer has already been checked for workload/image/CUDA compatibility; it does not infer driver compatibility from a GPU name. Do not add multi-GPU memory together unless the workload actually supports the required sharding strategy.
+Reject a candidate before scoring when it misses minimum VRAM, GPU count, current availability, the conservative budget ceiling, or the conservative deadline. Offline offers must already be checked for workload/image/CUDA compatibility. The Enterprise live path additionally asks the stock API for a CUDA range plus CPU/RAM bounds, but it still does not infer framework compatibility from a GPU name. Do not add multi-GPU memory unless the workload actually supports the required sharding strategy.
 
 For GPU offer `g` and GPU count `n`, the planner estimates:
 
@@ -33,3 +33,5 @@ Recommend a short paid calibration only when all of these are true:
 3. the full run is long enough that the expected wrong-choice cost exceeds the calibration.
 
 A short task or an obvious winner does not need ceremonial calibration.
+
+After a comparable successful run, write the observation back to the matching catalog profile. Separate setup/transfer from compute, calculate `performance_factor = reference_compute_time / observed_compute_time`, and update the overhead estimates. Raise `performance_confidence` only after repeatable runs with the same model, data path, precision, and batch semantics. Keep failed, OOM, or scientifically changed runs as diagnosis evidence rather than calibration data.
