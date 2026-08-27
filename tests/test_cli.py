@@ -1,0 +1,575 @@
+"""CLI contract tests.  Every AutoDL call is mocked; the suite uses no network."""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from autodl_research_pilot import cli
+from autodl_research_pilot import mcp_server
+from autodl_research_pilot.plans import apply_plan, resolve_create_payload
+
+
+class CliTests(unittest.TestCase):
+    @patch("autodl_research_pilot.cli.schedule_plan")
+    @patch("autodl_research_pilot.cli.load_offers")
+    @patch("autodl_research_pilot.cli.load_policy")
+    @patch("autodl_research_pilot.cli.load_project")
+    def test_plan_prints_stable_json(
+        self, load_project, load_policy, load_offers, schedule_plan
+    ):
+        load_project.return_value = object()
+        load_policy.return_value = object()
+        load_offers.return_value = (object(),)
+        schedule_plan.return_value = {
+            "status": "selected",
+            "selected": {"offer_id": "fast", "cost": 12.5},
+        }
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(
+                ["plan", "--project", "project.toml", "--offers", "offers.toml"]
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(json.loads(stdout.getvalue()), schedule_plan.return_value)
+        self.assertLess(stdout.getvalue().index('"selected"'), stdout.getvalue().index('"status"'))
+        schedule_plan.assert_called_once_with(
+            load_project.return_value,
+            load_offers.return_value,
+            load_policy.return_value,
+            profile=None,
+        )
+
+    def test_cli_applies_policy_from_project_toml(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_path = Path(temp_dir) / "project.toml"
+            offers_path = Path(temp_dir) / "offers.toml"
+            project_path.write_text(
+                """
+[project]
+reference_runtime_hours = 10
+min_vram_gb = 16
+deadline_hours = 10.5
+
+[project.admission]
+scientific_go = true
+smoke_passed = true
+data_ready = true
+environment_ready = true
+checkpoint_ready = true
+
+[policy]
+conservative_base_multiplier = 1.0
+low_confidence_max_multiplier = 1.0
+""",
+                encoding="utf-8",
+            )
+            offers_path.write_text(
+                """
+[[offers]]
+id = "gpu"
+kind = "rent"
+provider = "autodl"
+gpu_model = "GPU"
+vram_gb = 24
+available_gpus = 1
+price_per_gpu_hour = 1
+performance_factor = 1
+performance_confidence = 1
+""",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                exit_code = cli.main(
+                    [
+                        "plan",
+                        "--project",
+                        str(project_path),
+                        "--offers",
+                        str(offers_path),
+                    ]
+                )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["status"], "selected")
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
+    def test_power_off_is_preview_by_default(self, client_type):
+        client = client_type.return_value
+        client.power_off.return_value = {
+            "preview": True,
+            "method": "POST",
+            "path": "/instance/power_off",
+        }
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(["power-off", "instance-1"])
+
+        self.assertEqual(exit_code, 0)
+        client.power_off.assert_called_once_with("instance-1", confirm=False)
+        value = json.loads(stdout.getvalue())
+        self.assertFalse(value["confirmed"])
+        self.assertTrue(value["result"]["preview"])
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
+    def test_release_executes_only_with_confirm(self, client_type):
+        client = client_type.return_value
+        client.release_instance.return_value = {"instance_uuid": "instance-2"}
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(["release", "instance-2", "--confirm"])
+
+        self.assertEqual(exit_code, 0)
+        client.release_instance.assert_called_once_with("instance-2", confirm=True)
+        self.assertTrue(json.loads(stdout.getvalue())["confirmed"])
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
+    def test_power_on_confirm_is_blocked_without_bounded_plan(self, client_type):
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(["power-on", "instance-2", "--confirm"])
+
+        self.assertEqual(exit_code, 0)
+        self.assertFalse(json.loads(stdout.getvalue())["executed"])
+        client_type.return_value.power_on.assert_not_called()
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
+    def test_api_status_is_read_only(self, client_type):
+        client_type.return_value.instance_status.return_value = {"status": "running"}
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(["api", "status", "instance-3"])
+
+        self.assertEqual(exit_code, 0)
+        client_type.return_value.instance_status.assert_called_once_with("instance-3")
+        self.assertEqual(json.loads(stdout.getvalue()), {"status": "running"})
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
+    def test_client_error_is_stable_json_on_stderr(self, client_type):
+        client_type.return_value.wallet_balance.side_effect = RuntimeError("offline")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            exit_code = cli.main(["api", "wallet"])
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            json.loads(stderr.getvalue()),
+            {
+                "error": {"message": "offline", "type": "RuntimeError"},
+                "ok": False,
+            },
+        )
+
+    def test_usage_error_is_json(self):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            exit_code = cli.main(["api"])
+
+        self.assertEqual(exit_code, 2)
+        value = json.loads(stderr.getvalue())
+        self.assertEqual(value["error"]["type"], "CliUsageError")
+        self.assertIn("api_command", value["error"]["message"])
+
+
+class PlanApplicationTests(unittest.TestCase):
+    def test_rental_without_create_parameters_requests_human_input(self):
+        client = Mock()
+        result = apply_plan(
+            client,
+            {
+                "status": "selected",
+                "selected": {
+                    "kind": "rent",
+                    "provider": "autodl",
+                    "gpu_count": 1,
+                },
+            },
+        )
+
+        self.assertTrue(result["needs_input"])
+        client.create_instance.assert_not_called()
+
+    def test_complete_fields_are_assembled_without_defaults(self):
+        document = {
+            "selected": {
+                "kind": "rent",
+                "gpu_count": 2,
+                "gpu_spec_uuid": "spec-1",
+            },
+            "project": {
+                "image_uuid": "image-1",
+                "cuda_v_from": "118",
+                "expand_system_disk_by_gb": 20,
+                "data_center_list": ["dc-a"],
+            },
+        }
+        self.assertEqual(
+            resolve_create_payload(document),
+            {
+                "req_gpu_amount": 2,
+                "expand_system_disk_by_gb": 20,
+                "gpu_spec_uuid": "spec-1",
+                "image_uuid": "image-1",
+                "cuda_v_from": "118",
+                "data_center_list": ["dc-a"],
+            },
+        )
+
+    def test_apply_plan_passes_confirm_through(self):
+        client = Mock()
+        client.create_instance.return_value = {"uuid": "created"}
+        document = {
+            "status": "selected",
+            "admission": {"rent_admitted": True},
+            "project": {"stop_policy": "manual_power_off_after_results"},
+            "selected": {
+                "kind": "rent",
+                "provider": "autodl",
+                "quote_is_current": True,
+                "execution_ready": True,
+                "offer_id": "offer-1",
+                "autodl_create_payload": {
+                    "req_gpu_amount": 1,
+                    "expand_system_disk_by_gb": 20,
+                    "gpu_spec_uuid": "spec-1",
+                    "image_uuid": "image-1",
+                    "cuda_v_from": 118,
+                    "data_center_list": ["dc-a"],
+                },
+            },
+        }
+
+        result = apply_plan(client, document, confirm=True)
+
+        client.create_instance.assert_called_once_with(
+            {
+                "req_gpu_amount": 1,
+                "expand_system_disk_by_gb": 20,
+                "gpu_spec_uuid": "spec-1",
+                "image_uuid": "image-1",
+                "cuda_v_from": 118,
+                "data_center_list": ["dc-a"],
+            },
+            confirm=True,
+        )
+        self.assertTrue(result["executed"])
+
+    def test_create_payload_cannot_override_selected_gpu_contract(self):
+        client = Mock()
+        document = {
+            "status": "selected",
+            "selected": {
+                "kind": "rent",
+                "provider": "autodl",
+                "gpu_count": 2,
+                "gpu_spec_uuid": "spec-approved",
+                "autodl_create_payload": {
+                    "req_gpu_amount": 2,
+                    "expand_system_disk_by_gb": 20,
+                    "gpu_spec_uuid": "spec-approved",
+                    "image_uuid": "image-approved",
+                    "cuda_v_from": 124,
+                },
+            },
+        }
+
+        with self.assertRaisesRegex(ValueError, "conflicts with the approved plan"):
+            apply_plan(
+                client,
+                document,
+                create_payload={"req_gpu_amount": 4, "gpu_spec_uuid": "different-spec"},
+            )
+        client.create_instance.assert_not_called()
+
+    def test_preview_contains_bounded_approval_context(self):
+        client = Mock()
+        client.create_instance.return_value = {"preview": True}
+        document = {
+            "status": "selected",
+            "currency": "CNY",
+            "admission": {"rent_admitted": True},
+            "project": {
+                "budget": 100,
+                "deadline_hours": 12,
+                "deadline_at": "2026-08-30T18:00:00+08:00",
+                "stop_policy": "manual_power_off_after_results",
+            },
+            "selected": {
+                "kind": "rent",
+                "provider": "autodl",
+                "execution_ready": True,
+                "quote_is_current": True,
+                "gpu_model": "GPU",
+                "gpu_count": 1,
+                "gpu_spec_uuid": "spec-1",
+                "expected_elapsed_hours": 8,
+                "elapsed_hours": 10,
+                "expected_cost": 40,
+                "cost": 50,
+                "hourly_price_per_gpu": 5,
+                "quote_source": "fixture",
+                "autodl_create_payload": {
+                    "req_gpu_amount": 1,
+                    "expand_system_disk_by_gb": 20,
+                    "gpu_spec_uuid": "spec-1",
+                    "image_uuid": "image-1",
+                    "cuda_v_from": 124,
+                    "data_center_list": ["dc-a"],
+                },
+            },
+        }
+
+        result = apply_plan(client, document)
+
+        self.assertEqual(result["approval_context"]["gpu"]["spec_uuid"], "spec-1")
+        self.assertEqual(
+            result["approval_context"]["time"]["deadline_at"],
+            "2026-08-30T18:00:00+08:00",
+        )
+        self.assertEqual(result["approval_context"]["execution"]["mode"], "manual_after_create")
+
+    def test_confirm_is_blocked_for_non_current_quote(self):
+        client = Mock()
+        document = {
+            "status": "selected",
+            "admission": {"rent_admitted": True},
+            "project": {"stop_policy": "manual_power_off_after_results"},
+            "selected": {
+                "kind": "rent",
+                "provider": "autodl",
+                "quote_is_current": False,
+                "execution_ready": False,
+                "needs_input": ["current_quote_confirmation"],
+                "autodl_create_payload": {
+                    "req_gpu_amount": 1,
+                    "expand_system_disk_by_gb": 20,
+                    "gpu_spec_uuid": "spec-1",
+                    "image_uuid": "image-1",
+                    "cuda_v_from": 124,
+                    "data_center_list": ["dc-a"],
+                },
+            },
+        }
+
+        result = apply_plan(client, document, confirm=True)
+
+        self.assertFalse(result["executed"])
+        self.assertIn("current_quote_confirmation", result["blockers"])
+        client.create_instance.assert_not_called()
+
+    def test_apply_plan_rejects_out_of_range_pro_payload(self):
+        client = Mock()
+        document = {
+            "status": "selected",
+            "selected": {
+                "kind": "rent",
+                "provider": "autodl",
+                "autodl_create_payload": {
+                    "req_gpu_amount": 5,
+                    "expand_system_disk_by_gb": 501,
+                    "gpu_spec_uuid": "spec-1",
+                    "image_uuid": "image-1",
+                    "cuda_v_from": 124,
+                },
+            },
+        }
+
+        with self.assertRaisesRegex(ValueError, "req_gpu_amount"):
+            apply_plan(client, document)
+        client.create_instance.assert_not_called()
+
+    def test_confirm_blocks_expired_absolute_deadline(self):
+        document = self._ready_plan_with_deadline(
+            datetime.now(timezone.utc) - timedelta(hours=1),
+            elapsed_hours=0.5,
+        )
+        client = Mock()
+
+        result = apply_plan(client, document, confirm=True)
+
+        self.assertIn("deadline_no_longer_feasible", result["blockers"])
+        client.create_instance.assert_not_called()
+
+    def test_confirm_blocks_deadline_shorter_than_conservative_runtime(self):
+        document = self._ready_plan_with_deadline(
+            datetime.now(timezone.utc) + timedelta(hours=1),
+            elapsed_hours=2.0,
+        )
+        client = Mock()
+
+        result = apply_plan(client, document, confirm=True)
+
+        self.assertIn("deadline_no_longer_feasible", result["blockers"])
+        client.create_instance.assert_not_called()
+
+    def test_confirm_blocks_stale_relative_deadline(self):
+        document = self._ready_plan_with_deadline(
+            datetime.now(timezone.utc) + timedelta(days=1),
+            elapsed_hours=2.0,
+        )
+        document["project"].pop("deadline_at")
+        document["project"]["planned_at"] = (
+            datetime.now(timezone.utc) - timedelta(hours=3)
+        ).isoformat()
+        document["project"]["deadline_hours"] = 4
+        client = Mock()
+
+        result = apply_plan(client, document, confirm=True)
+
+        self.assertIn("deadline_no_longer_feasible", result["blockers"])
+        client.create_instance.assert_not_called()
+
+    def test_confirm_uses_stricter_relative_deadline_when_absolute_is_later(self):
+        document = self._ready_plan_with_deadline(
+            datetime.now(timezone.utc) + timedelta(days=1),
+            elapsed_hours=1.25,
+        )
+        document["project"]["planned_at"] = (
+            datetime.now(timezone.utc) - timedelta(hours=2)
+        ).isoformat()
+        document["project"]["deadline_hours"] = 3
+        client = Mock()
+
+        result = apply_plan(client, document, confirm=True)
+
+        self.assertIn("deadline_no_longer_feasible", result["blockers"])
+        client.create_instance.assert_not_called()
+
+    @staticmethod
+    def _ready_plan_with_deadline(deadline: datetime, elapsed_hours: float):
+        return {
+            "status": "selected",
+            "admission": {"rent_admitted": True},
+            "project": {
+                "deadline_at": deadline.isoformat(),
+                "stop_policy": "human_power_off_after_results",
+            },
+            "selected": {
+                "kind": "rent",
+                "provider": "autodl",
+                "quote_is_current": True,
+                "execution_ready": True,
+                "elapsed_hours": elapsed_hours,
+                "autodl_create_payload": {
+                    "req_gpu_amount": 1,
+                    "expand_system_disk_by_gb": 20,
+                    "gpu_spec_uuid": "spec-1",
+                    "image_uuid": "image-1",
+                    "cuda_v_from": 124,
+                    "data_center_list": ["dc-a"],
+                },
+            },
+        }
+
+    def test_apply_plan_cli_accepts_json_override(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan_path = Path(temp_dir) / "plan.json"
+            plan_path.write_text(
+                json.dumps(
+                    {
+                        "status": "selected",
+                        "admission": {"rent_admitted": True},
+                        "project": {"stop_policy": "manual_power_off_after_results"},
+                        "selected": {
+                            "kind": "rent",
+                            "provider": "autodl",
+                            "quote_is_current": True,
+                            "needs_input": [
+                                "gpu_spec_uuid",
+                                "image_uuid",
+                                "cuda_v_from",
+                                "expand_system_disk_by_gb",
+                                "data_center_list",
+                            ],
+                            "execution_ready": False,
+                            "offer_id": "offer-1",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            client = Mock()
+            client.create_instance.return_value = {"preview": True}
+            stdout = io.StringIO()
+            with patch("autodl_research_pilot.cli.AutoDLClient", return_value=client):
+                with redirect_stdout(stdout):
+                    exit_code = cli.main(
+                        [
+                            "apply-plan",
+                            "--plan",
+                            str(plan_path),
+                            "--create-payload",
+                            (
+                                '{"req_gpu_amount":1,"expand_system_disk_by_gb":20,'
+                                '"gpu_spec_uuid":"spec-1","image_uuid":"image-1",'
+                                '"cuda_v_from":118,"data_center_list":["dc-a"]}'
+                            ),
+                        ]
+                    )
+
+        self.assertEqual(exit_code, 0)
+        client.create_instance.assert_called_once_with(
+            {
+                "req_gpu_amount": 1,
+                "expand_system_disk_by_gb": 20,
+                "gpu_spec_uuid": "spec-1",
+                "image_uuid": "image-1",
+                "cuda_v_from": 118,
+                "data_center_list": ["dc-a"],
+            },
+            confirm=False,
+        )
+        self.assertFalse(json.loads(stdout.getvalue())["confirmed"])
+
+
+class McpAdapterTests(unittest.TestCase):
+    class FakeFastMCP:
+        def __init__(self, name, instructions=None):
+            self.name = name
+            self.instructions = instructions
+            self.tools = {}
+
+        def tool(self):
+            def register(function):
+                self.tools[function.__name__] = function
+                return function
+
+            return register
+
+    def test_mcp_registers_required_tools_and_mutations_preview(self):
+        client = Mock()
+        client.power_off.return_value = {"preview": True}
+        with patch.object(mcp_server, "FastMCP", self.FakeFastMCP):
+            server = mcp_server.create_server(lambda: client)
+
+        self.assertEqual(
+            set(server.tools),
+            {
+                "plan",
+                "wallet",
+                "instances",
+                "images",
+                "stock",
+                "status",
+                "snapshot",
+                "create_from_plan",
+                "power_on",
+                "power_off",
+                "release",
+            },
+        )
+        result = server.tools["power_off"]("instance-4")
+        client.power_off.assert_called_once_with("instance-4", confirm=False)
+        self.assertTrue(result["preview"])
+
+
+if __name__ == "__main__":
+    unittest.main()

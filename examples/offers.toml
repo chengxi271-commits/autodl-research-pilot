@@ -1,0 +1,72 @@
+# All prices below are illustrative fixtures. Replace them with current quotes.
+
+[[offers]]
+id = "local-16g"
+name = "Local 16 GB GPU"
+kind = "local"
+provider = "local"
+gpu_model = "LOCAL_GPU"
+vram_gb = 16
+available_gpus = 1
+price_per_gpu_hour = 0
+performance_factor = 0.72
+performance_confidence = 0.95
+quote_source = "owned_resource"
+quote_source_note = "Marginal power cost omitted in this fixture"
+
+[[offers]]
+id = "autodl-slow-value"
+name = "AutoDL 48 GB value tier"
+kind = "rent"
+provider = "autodl"
+gpu_model = "GPU_VALUE_48G"
+gpu_spec_uuid = "v-48g-350w"
+vram_gb = 48
+available_gpus = 2
+price_per_gpu_hour = 1.50
+performance_factor = 0.65
+performance_confidence = 0.70
+setup_hours = 0.35
+transfer_hours = 0.50
+multi_gpu_efficiency = 0.84
+quote_source = "illustrative_fixture"
+quote_source_note = "Replace with a current human-supplied AutoDL quote"
+quote_is_current = false
+
+[[offers]]
+id = "autodl-balanced"
+name = "AutoDL 48 GB balanced tier"
+kind = "rent"
+provider = "autodl"
+gpu_model = "GPU_BALANCED_48G"
+gpu_spec_uuid = "v-48g"
+vram_gb = 48
+available_gpus = 2
+price_per_gpu_hour = 2.40
+performance_factor = 1.00
+performance_confidence = 0.78
+setup_hours = 0.30
+transfer_hours = 0.40
+multi_gpu_efficiency = 0.88
+quote_source = "illustrative_fixture"
+quote_source_note = "Replace with a current human-supplied AutoDL quote"
+quote_is_current = false
+
+[[offers]]
+id = "autodl-fast"
+name = "AutoDL 32 GB fast tier"
+kind = "rent"
+provider = "autodl"
+gpu_model = "GPU_FAST_32G"
+gpu_spec_uuid = "5090-p"
+vram_gb = 32
+available_gpus = 2
+price_per_gpu_hour = 4.00
+performance_factor = 1.55
+performance_confidence = 0.72
+setup_hours = 0.25
+transfer_hours = 0.30
+multi_gpu_efficiency = 0.90
+quote_source = "illustrative_fixture"
+quote_source_note = "Replace with a current human-supplied AutoDL quote"
+quote_is_current = false

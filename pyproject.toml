@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autodl-research-pilot"
+version = "0.1.0"
+description = "Human-approved, evidence-aware AutoDL GPU scheduling for Codex research workflows."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+authors = [
+  { name = "Isidore Chan" }
+]
+keywords = ["autodl", "codex", "gpu", "research", "scheduler", "mcp"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence"
+]
+dependencies = []
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.26,<2"]
+
+[project.scripts]
+autodl-pilot = "autodl_research_pilot.cli:main"
+autodl-pilot-mcp = "autodl_research_pilot.mcp_server:main"
+
+[project.urls]
+Homepage = "https://github.com/chengxi271-commits/autodl-research-pilot"
+Repository = "https://github.com/chengxi271-commits/autodl-research-pilot"
+Issues = "https://github.com/chengxi271-commits/autodl-research-pilot/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.unittest]
+start-directory = "tests"

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 180" role="img" aria-label="AutoDL Research Pilot">
+  <rect width="720" height="180" rx="28" fill="#082f49"/>
+  <rect x="28" y="26" width="128" height="128" rx="26" fill="#0f766e"/>
+  <path d="M49 101h20l10-42 17 72 11-50 8 20h17" fill="none" stroke="#ecfeff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="132" cy="101" r="7" fill="#fbbf24"/>
+  <text x="184" y="82" fill="#f8fafc" font-family="Segoe UI,Arial,sans-serif" font-size="44" font-weight="700">AutoDL Research Pilot</text>
+  <text x="185" y="124" fill="#99f6e4" font-family="Segoe UI,Arial,sans-serif" font-size="23">measure total cost · approve once · stop the meter</text>
+</svg>

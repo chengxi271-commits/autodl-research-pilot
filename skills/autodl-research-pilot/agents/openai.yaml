@@ -1,0 +1,9 @@
+interface:
+  display_name: "AutoDL Research Pilot"
+  short_description: "Choose and approve research GPU rentals"
+  icon_small: "./assets/icon.svg"
+  icon_large: "./assets/logo.svg"
+  brand_color: "#0F766E"
+  default_prompt: "Use $autodl-research-pilot to decide whether this workload should run locally or rent an AutoDL GPU."
+policy:
+  allow_implicit_invocation: true

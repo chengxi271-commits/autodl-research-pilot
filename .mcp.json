@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "autodl-research-pilot": {
+      "command": "powershell.exe",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/start-mcp.ps1"],
+      "cwd": "."
+    }
+  }
+}

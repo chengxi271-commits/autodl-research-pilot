@@ -1,0 +1,45 @@
+{
+  "name": "autodl-research-pilot",
+  "version": "0.1.0",
+  "description": "Human-in-the-loop AutoDL GPU planning and lifecycle controls for Codex research workflows.",
+  "author": {
+    "name": "Isidore Chan",
+    "url": "https://github.com/chengxi271-commits"
+  },
+  "homepage": "https://github.com/chengxi271-commits/autodl-research-pilot",
+  "repository": "https://github.com/chengxi271-commits/autodl-research-pilot",
+  "license": "Apache-2.0",
+  "keywords": [
+    "autodl",
+    "codex",
+    "gpu-scheduling",
+    "human-in-the-loop",
+    "research",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "AutoDL Research Pilot",
+    "shortDescription": "Plan and approve research GPU rentals",
+    "longDescription": "Compare local, existing, and rentable GPUs using workload evidence, total cost, deadline, and memory constraints; then let Codex operate the approved AutoDL plan through preview-first MCP tools.",
+    "developerName": "Isidore Chan",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write",
+      "Infrastructure management",
+      "Research scheduling"
+    ],
+    "websiteURL": "https://github.com/chengxi271-commits/autodl-research-pilot",
+    "defaultPrompt": [
+      "比较本地与 AutoDL 候选，给出是否租卡和 GPU 选择",
+      "按平衡模式规划这次训练，先展示成本和时间再执行",
+      "查看 AutoDL 余额与运行实例，不修改任何资源"
+    ],
+    "composerIcon": "./assets/icon.svg",
+    "logo": "./assets/logo.svg",
+    "screenshots": [],
+    "brandColor": "#0F766E"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "autodl-research-pilot": {
+      "command": ".venv/bin/python",
+      "args": ["-m", "autodl_research_pilot.mcp_server"],
+      "cwd": "."
+    }
+  }
+}

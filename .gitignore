@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+dist/
+build/
+.env
+*.plan.json
+run-state/
+pip-build-env-*/
+pip-metadata-*/
+pip-unpack-*/
+tmp*/

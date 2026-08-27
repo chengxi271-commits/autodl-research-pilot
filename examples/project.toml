@@ -1,0 +1,29 @@
+[project]
+name = "paper-ablation-fixture"
+
+# Estimated duration on a one-GPU reference whose performance_factor is 1.0.
+reference_runtime_hours = 30
+prediction_confidence = 0.75
+min_vram_gb = 24
+vram_mode = "per_gpu"
+max_gpus = 2
+scaling_efficiency = 0.82
+budget_cny = 140
+deadline_hours = 30
+profile = "balanced"
+stop_policy = "human_power_off_on_completion_failure_or_deadline"
+
+# Explicit AutoDL Pro creation inputs. These values are examples, not account quotes.
+image_uuid = "base-image-l2t43iu6uk"
+cuda_v_from = 118
+expand_system_disk_by_gb = 20
+data_center_list = ["westDC3"]
+instance_name = "paper-ablation-fixture"
+# No start_command: this fixture demonstrates a manual-after-create launch.
+
+[project.admission]
+scientific_go = true
+smoke_passed = true
+data_ready = true
+environment_ready = true
+checkpoint_ready = true
