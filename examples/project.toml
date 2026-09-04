@@ -16,9 +16,8 @@ stop_policy = "human_power_off_on_completion_failure_or_deadline"
 # Explicit AutoDL Pro creation inputs. These values are examples, not account quotes.
 image_uuid = "base-image-l2t43iu6uk"
 cuda_v_from = 118
-expand_system_disk_by_gb = 20
 data_center_list = ["westDC3"]
-instance_name = "paper-ablation-fixture"
+instance_name = "paper-ablation-RUN_ID" # replace RUN_ID before confirmation
 # No start_command: this fixture demonstrates a manual-after-create launch.
 
 [project.admission]
@@ -27,3 +26,35 @@ smoke_passed = true
 data_ready = true
 environment_ready = true
 checkpoint_ready = true
+
+[project.runtime]
+mode = "interactive"
+phase = "full"
+launch_policy = "manual_after_preflight"
+requires_jupyter = true
+requires_restart = true
+
+[project.capacity]
+system_required_gb = 45
+local_hot_required_gb = 30
+cache_required_gb = 8
+persistent_required_gb = 8
+headroom_gb = 10
+workspace_expected_inodes = 20000
+persistent_expected_inodes = 5000
+min_cpu_cores = 8
+min_ram_gb = 32
+ram_working_set_gb = 24
+min_gpu_count = 1
+
+[project.storage]
+workspace = "/root/paper-ablation"
+cache = "/root/autodl-tmp/cache"
+persistent_output = "/root/autodl-fs/paper-ablation"
+prepared_regions = ["westDC3"]
+file_storage_ready = true
+
+[project.network]
+download_gb = 0
+sources = []
+cache_ready = true

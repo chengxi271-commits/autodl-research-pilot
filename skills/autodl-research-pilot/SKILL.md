@@ -1,81 +1,138 @@
 ---
 name: autodl-research-pilot
-description: Plan and operate AutoDL research compute from the official API. Discover live enterprise stock and wallet state, choose a GPU from workload evidence and a price ceiling, preview the exact deployment, wait for human approval, then create, monitor, stop, and retrieve the run.
+description: Inspect, select, rent, and observe AutoDL compute for a concrete research workload. Use when Codex must decide between local, existing, Pro, or Enterprise Elastic GPUs; validate disk, network, persistence, and runtime fit; or operate an approved AutoDL run through the API and SSH.
 ---
 
 # AutoDL Research Pilot
 
-Use this skill when a research task may need AutoDL compute. Start from the API and the experiment contract, not from a favorite GPU model. Keep model, dataset, split, seeds, precision semantics, batch semantics, and evaluation fixed while comparing hardware.
+Treat a GPU rental as part of the experiment, not as the first step. Keep the model, data, split, seeds, precision, batch semantics, and evaluation fixed while comparing compute paths.
 
-## Choose the product path first
+## Decide before calling the market
 
-- **Enterprise Elastic** is the API-first path. Discovery reads wallet and filtered regional stock, then includes deployments and private images when the token exposes them. Container and event reads apply after a deployment UUID exists. A selected plan becomes an Elastic `Container` deployment with an API-enforced `price_to` ceiling.
-- **Personal Pro** exposes wallet, existing instances, snapshots, status, images, and lifecycle actions, but no public pre-allocation price or stock catalog. Ask for a fresh console quote before creating a new Pro instance. Do not present configured Pro quotes as API-discovered prices.
+1. Freeze the success artifact, command, expected runtime, VRAM need, data and model bytes, temporary expansion space, checkpoint/resume path, budget, and deadline.
+2. Complete `[project.runtime]`, `[project.capacity]`, `[project.storage]`, and `[project.network]`. Record `phase = audition|full` and use `launch_policy = product_default` for a cross-product decision. Separate system, workspace, cache, persistent and headroom capacity; bind those demands to concrete storage paths; declare every network source, its `primary_download_source`, and observations per region. Then run:
 
-Read [api-boundaries.md](references/api-boundaries.md) before interpreting an endpoint. Read [autodl-field-guide.md](references/autodl-field-guide.md) when choosing GPU/CPU/RAM, storage, images, commands, monitoring, or recovery.
+   ```text
+   autodl-pilot workload-inspect --project PROJECT.toml
+   ```
 
-## Plan from live state
+   Missing measurements remain explicit. Do not replace them with a favorite GPU or a guessed disk size.
+3. Prefer, in order, a capable local GPU, an already prepared worker, and a new rental. Include cold-start downloads and environment setup when comparing a warm worker with a nominally cheaper new one.
+4. **Pro** fits interactive, Jupyter, restartable, warm-state work when its path-mapped system/data capacity passes. **Enterprise Elastic Container** fits a bounded batch only when workspace and cache plus headroom fit its fixed 50 GB local disk, durable output is ready in the selected region, and an embedded preflight precedes the command. The current live planner creates one GPU per container; idle-card counts do not establish same-host multi-GPU capacity.
+5. If exactly one backend is compatible, continue with it. If both are compatible, `recommended_backend` stays empty: generate Pro/local and Elastic source plans under the same workload contract and use `portfolio-plan`. Never select Elastic merely because it has live inventory.
 
-1. Freeze the workload: completion condition, reference runtime or throughput, minimum VRAM, precision, useful GPU count, scaling evidence, data location, output path, checkpoint interval/resume command, budget, and exact deadline.
-2. Run the cheapest representative smoke test that can catch a real import, data-path, CUDA, or OOM failure. Skip calibration when it cannot change the hardware choice.
-3. For Enterprise Elastic, define supported GPU profiles with workload throughput evidence, VRAM, setup/transfer time, CPU/RAM bounds, regions, and a maximum hourly price. Call `live-plan`; it reads wallet and filtered stock itself. For Personal Pro, read account state and combine it with a current console quote through `plan`.
-   If `dc_list` contains several regions, make the input and output paths available in every one of them or restrict the list to the prepared region. `/root/autodl-fs` is a same-region mount and must be initialized there first.
-4. Reject candidates that miss VRAM, CUDA/framework compatibility, inventory, conservative budget, or conservative deadline. AutoDL's generic benchmark is a prior only: it is single-GPU, uses synthetic in-memory data, and excludes the workload's CPU and I/O path.
-5. Show the chosen candidate and Pareto alternatives with expected/conservative total time and cost. Explain when a faster expensive GPU wins because its shorter runtime reduces the whole bill.
+Read [decision-policy.md](references/decision-policy.md) for the cost/time decision and [autodl-field-guide.md](references/autodl-field-guide.md) for product, hardware, storage, and region semantics.
 
-Enterprise main path:
+## Establish a usable control plane
+
+Prefer the documented Developer API. Diagnose capabilities rather than treating token presence as health:
+
+```text
+autodl-pilot auth status --live
+autodl-pilot doctor --live --instance-uuid INSTANCE_UUID
+autodl-pilot resources
+```
+
+- `auth`, `permission`, `transient`, `request-shape`, `contract`, and `configuration` failures require different actions. Only transient read failures receive bounded retries. A mutation is attempted once; reconcile state before trying it again.
+- Supply `AUTODL_TOKEN` in the process or use `autodl-pilot auth login` with the optional OS keyring extra. `auth status` reports `active_source`; when `keyring_shadowed_by_environment=true`, unset the stale environment token before expecting a new keyring value. Never copy a token into a plan, command argument, log, fixture, or MCP result.
+- The logged-in-console adapter is an **undocumented compatibility path**. It is disabled by default and supports only observed Pro list/snapshot, power on/off, and system-disk preview/apply routes. Enable it only after a human supplies a fresh browser-session Authorization and AppVersion:
+
+  ```text
+  autodl-pilot auth console-login --app-version APP_VERSION
+  autodl-pilot --pro-control-plane auto auth status --live --instance-uuid INSTANCE_UUID
+  ```
+
+  For Pro reads, `auto` falls back only after a Developer API auth, permission, request-shape, or contract failure. A confirmed power mutation is never sent again through the console: inspect state, then explicitly select `console` and preview a new action if needed. The adapter does not invent console create/release routes. Refresh or remove the compatibility credential when the web session or frontend version changes.
+
+Read [api-boundaries.md](references/api-boundaries.md) before using fallback authentication, interpreting prices, or retrying an API failure.
+
+## Plan and approve one request
+
+For Elastic, join live wallet and filtered regional stock with workload-specific GPU profiles:
 
 ```text
 autodl-pilot discover --catalog CATALOG.toml
-autodl-pilot live-plan --project PROJECT.toml --catalog CATALOG.toml --profile balanced --output PLAN.json
+autodl-pilot live-plan --project PROJECT.toml --catalog CATALOG.toml \
+  --profile balanced --output PLAN.json
 autodl-pilot apply-live-plan --plan PLAN.json
 ```
 
-`live-plan` performs discovery even when `discover` was not run separately. The last command is a zero-mutation preview. Show its exact allowed regions, GPU, count, image, command, CPU/RAM bounds, `price_to`, expected/conservative cost, wallet observation, deadline, and stop behavior.
-
-## Approval and execution
-
-- Wallet, stock, image, instance, deployment, container, status, and snapshot reads need no spending confirmation.
-- Create, start, stop, delete, power-off, and release default to previews. Execute after the human approves the displayed action by requesting the same operation with `confirm=true` or `--confirm`.
-- Before confirmed Elastic creation, re-read wallet, the frozen run name, the selected image when private, and every catalog stock filter; then recheck deadline feasibility. If the selected profile disappears or a previously unavailable candidate appears, return to planning rather than creating from a stale ranking or silently substituting an unapproved GPU or a region outside the approved `dc_list`.
-- A change to GPU/count, image, command, price ceiling, budget, deadline, or scientific contract needs a new plan. A normal fluctuation in idle-card count does not.
-- Keep the developer token in `AUTODL_TOKEN`; never place it in a command argument, plan, log, repository file, or MCP response.
+For Pro, combine the workload-derived disk expansion with a current console quote and the offline candidate plan:
 
 ```text
-autodl-pilot apply-live-plan --plan PLAN.json --confirm
-autodl-pilot api deployments
-autodl-pilot api containers --payload '{"deployment_uuid":"DEPLOYMENT_UUID","page_index":1,"page_size":10}'
-autodl-pilot api events --payload '{"deployment_uuid":"DEPLOYMENT_UUID","page_index":1,"page_size":10,"offset":0}'
-autodl-pilot deployment-stop DEPLOYMENT_UUID
-autodl-pilot deployment-stop DEPLOYMENT_UUID --confirm
-autodl-pilot deployment-delete DEPLOYMENT_UUID
-autodl-pilot deployment-delete DEPLOYMENT_UUID --confirm
+autodl-pilot plan --project PROJECT.toml --offers OFFERS.toml --output PLAN.json
+autodl-pilot apply-plan --plan PLAN.json
 ```
 
-## Operate the research run
+For an AutoDL Pro rental, the planner floors every supplied offer's transfer time at the slowest measured `primary_download_source` ETA among its allowed data centers. Do not let a hand-written offer with a smaller transfer estimate bypass the workload's regional observation; missing regional evidence keeps a full run unready.
 
-### Enterprise Elastic
+When both products fit, compare the two source plans before either confirmation:
 
-- The current planner creates one bounded `Container` run. AutoDL also exposes `Job` for independent finite tasks and `ReplicaSet` for services; those deployment types are documented context, not generated by v0.2.
-- Run training in the foreground. `python train.py &` makes the command finish while work is still running and breaks the container lifecycle. Put complex setup in a script and call the environment's Python by absolute path when a non-interactive shell would not initialize Conda.
-- Container-local data is not persistent after stop, and the stopped container cannot be restarted. Without reuse it is released immediately; a reuse cache may retain leftovers but is not guaranteed storage. Copy hot input from `/root/autodl-fs` to `/root/autodl-tmp`, and write checkpoints/results back to persistent storage before the command exits. The five-second `cmd_before_shutdown` hook is not a checkpoint-upload window.
-- With `reuse_container=true`, a cached stopped container can retain files from its previous run. Make the command create or clean a run-specific working directory before staging data; reuse cache only when those leftovers are intentional.
+```text
+autodl-pilot portfolio-plan --plan PRO_PLAN.json --plan ELASTIC_PLAN.json \
+  --profile balanced --output PORTFOLIO.json
+```
 
-### Personal Pro
+Follow `next_action`; if the winner was not already selected and execution-ready in its source plan, re-run that source planner for the winning candidate before previewing it.
 
-- For a long SSH run, use `screen`, `tmux`, or a Jupyter terminal and redirect stdout/stderr to a named log. A disconnected SSH/IDE session must not own the training process.
-- API power-on supports GPU mode only. Web-console no-card mode can be useful for low-cost debugging or transfer, but do not claim the API selected it.
-- After create or power-on, read the snapshot and verify the current price in the console before committing to a long run. The documented Pro snapshot exposes raw `payg_price` fields without declaring their unit, and Pro creation has no public max-price field.
+The final command in each sequence is a zero-mutation preview. Show product, GPU/count, region, image, command, CPU/RAM, storage layout, disk expansion, price source or Elastic `price_to`, expected and conservative elapsed time/cost, deadline, checkpoint path, and stop policy. Create only after the researcher approves the same plan with `--confirm`. A changed GPU, image, region, disk, command, price bound, deadline, or scientific contract requires a new preview.
 
-### Both modes
+## Verify the allocated worker
 
-- Start diagnosis with `nvidia-smi -l 1` and CPU/RAM observation. GPU at 0% means first check device use and CUDA/framework compatibility. Stable 90%+ utilization supports considering a faster GPU or measured multi-GPU scaling. Low or oscillating utilization points first to CPU, DataLoader, storage, or synchronization.
-- A RAM-limit kill differs from CUDA OOM. For CUDA OOM, first check stale GPU processes and whether batch size 1 fits before changing the experiment or renting more hardware.
-- Prefer single-host multi-GPU after a measured scaling test. Elastic stock is single-card inventory; several idle cards can be on different hosts. Independent trials may use separate containers, but that is not synchronous distributed training.
-- Persist logs and checkpoints, verify the expected result is readable, then stop GPU billing. Release/delete is a separate decision after retrieval. Powered-off Pro data is retained, but a continuously stopped instance may be released after 15 days; local disks are not a backup.
+Provider state `running` does not prove that the experiment can run. Before a large download or model load, bind the remote observation to the approved plan:
 
-## Learn from the finished run
+```text
+autodl-pilot runtime-preflight pro INSTANCE_UUID \
+  --project PROJECT.toml --plan PRO_PLAN.json --network
+autodl-pilot resource-inspect pro INSTANCE_UUID --runtime --network \
+  --network-url https://SOURCE_HOST/SMALL_RANGE_OBJECT \
+  --workdir WORKDIR --required-free-bytes BYTES
+```
 
-After retrieval, record the container's documented `price / 1000` CNY rate, setup and transfer time, same-workload compute time or throughput, peak GPU/host memory, and the observed GPU/CPU/I/O bottleneck. Update only the matching catalog profile: with a fixed reference run, set `performance_factor = reference_compute_time / observed_compute_time`, and raise confidence only after comparable repeated runs. Keep failed, OOM, changed-precision, changed-data, and heavily input-bound runs as diagnosis notes rather than throughput calibration. This feedback loop is what improves the next rental decision.
+For Elastic, use `elastic DEPLOYMENT_UUID --container-uuid CONTAINER_UUID --plan ELASTIC_PLAN.json`. `product_default` resolves to `embedded_preflight`; the catalog must supply `preflight_cmd`, and the payload executes `preflight_cmd && cmd` in the foreground. Put mount, capacity, runtime and frozen-input checks there so failure prevents the expensive command. The later SSH preflight independently verifies the allocated GPU and exact selected region. On Pro, `--plan` verifies that the observed region belongs to its approved `data_center_list`.
 
-Use [run-lifecycle.md](references/run-lifecycle.md) for the compact handoff and [decision-policy.md](references/decision-policy.md) for scheduler math.
+Runtime inspection reveals SSH credentials only in memory, then reports sanitized CPU/RAM/load, actual filesystem free space and inodes, GPU memory/utilization/power/temperature, and bounded source probes. Gate capacity on actual `df` free bytes. Paths sharing one device are grouped and their capacity demands are summed before adding headroom.
+
+For a full Pro run, `product_default` resolves to `manual_after_preflight`. Leave `start_command` unset, create or power on the instance, pass the approved plan to runtime preflight, and launch the workload over SSH only after it passes. A Pro `start_command` failure does not make startup fail.
+
+When a stopped Pro worker needs more system disk, use the required free-space target from runtime preflight. The command reads current free space and derives the incremental expansion; do not reuse the create-time expansion-from-30-GB value:
+
+```text
+autodl-pilot --pro-control-plane console pro-disk-expand INSTANCE_UUID \
+  --required-free-gib GIB
+autodl-pilot --pro-control-plane console pro-disk-expand INSTANCE_UUID \
+  --required-free-gib GIB --current-free-gib CURRENT_FREE_GIB --confirm
+```
+
+`--required-free-gib` is the target free space on the root filesystem. The command subtracts snapshot free space; supply `--current-free-gib` only when snapshot usage is unavailable and preflight measured it. This system-disk action cannot solve a shortage on `/root/autodl-tmp` or external storage. The first command executes the provider's price/eligibility preview but not the expansion. Re-run `runtime-preflight --plan` after the next power-on.
+
+If downloads are required, probe every declared source on the selected worker and region; use only `primary_download_source` for bandwidth-derived ETA. One preflight accepts at most eight sources. Each direct or turbo route reads at most 1 MiB, uses a 10-second CLI timeout, and has a 30-second probe ceiling. A source without a built-in mapping blocks network preflight until the caller repeats `--network-source-url SOURCE=HTTPS_URL` with a credential-free object from that real source. Omitting `--network` is acceptable for a general telemetry read, not full-download admission. Use command-scoped routes: ordinary domestic indexes for pip/conda; direct versus `/etc/network_turbo` for GitHub or Hugging Face; and identity-bound resumable HTTP ranges for large objects that suffer peer-close failures. A non-empty resumable object needs a strong ETag/Last-Modified or an authoritative SHA-256. Read [remote-runtime.md](references/remote-runtime.md) for the bounded strategy.
+
+MCP `preflight_run` also defaults to `network=false`. Set `network=true`, pass the approved source plan as `approved_plan`, and provide custom probes through the `network_source_urls` mapping when performing the full network gate.
+
+## Audition, operate, and close
+
+Run the smallest representative slice that can change the decision. Record setup/transfer time, throughput, peak VRAM/RAM, GPU utilization, and remaining-work ETA. Then make an explicit choice: continue, stop, change transport, expand a stopped Pro disk, select another approved tier, or shard only when measured scaling supports it.
+
+For a comparable fractional run, calculate the regional inputs before editing the catalog:
+
+```text
+autodl-pilot audition-calibrate --project PROJECT.toml \
+  --profile-id PROFILE --region REGION --work-fraction FRACTION \
+  --compute-seconds SECONDS [--download-bytes BYTES --download-seconds SECONDS]
+```
+
+The download bytes/seconds, when supplied, must measure the declared `primary_download_source`; keep the returned region/source binding with the catalog update.
+
+Use bounded observation rather than relying on one web page:
+
+```text
+autodl-pilot resource-watch pro INSTANCE_UUID --samples 3 --interval 60 \
+  --runtime --hourly-price-cny PRICE_PER_GPU --gpu-count GPU_COUNT \
+  --billing-started-at ISO_TIME \
+  --budget-cny BUDGET --deadline-at ISO_TIME
+```
+
+`--hourly-price-cny` is the price per GPU-hour; the watcher multiplies it by `--gpu-count` and elapsed time. It reports budget/deadline alerts and does not stop resources automatically. Preserve the latest required checkpoint and result, verify that they are readable, then power off or stop compute. Release/delete is a separate preview and confirmation after retrieval. Keeping a powered-off Pro worker can be cheaper than rebuilding a large environment, but disk charges continue.
+
+Read [run-lifecycle.md](references/run-lifecycle.md) for the compact execution handoff. After a comparable successful run, update only the matching GPU/region profile with observed compute and transfer performance; do not calibrate from OOM, failed, or scientifically changed runs.

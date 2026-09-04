@@ -1,35 +1,88 @@
 # AutoDL API boundaries
 
-Checked against official AutoDL documentation on 2026-08-28.
+Checked against the official AutoDL documentation on 2026-09-04. Live account capabilities remain authoritative because verification level and product permissions differ by account.
 
-## Common rules
+## Documented Developer API
 
-- API host: `https://api.autodl.com`
-- Developer token: raw `Authorization` header, without `Bearer`
-- Business success: response field `code` equals `Success`
-- Wallet and Elastic price integers: divide by 1000 for CNY only where that endpoint specifies the unit
+Common rules:
 
-Official sources:
+- API host: `https://api.autodl.com`.
+- Send the developer token as the raw `Authorization` value, without `Bearer`.
+- Treat a response as business success only when `code == "Success"`; HTTP 200 alone is insufficient.
+- Convert wallet and Elastic price integers from CNY × 1000 only where the endpoint documents that unit.
 
-- [Common API](https://www.autodl.com/docs/common_api/)
-- [Container Instance Pro API](https://www.autodl.com/docs/instance_pro_api/)
-- [Elastic Deployment API](https://www.autodl.com/docs/esd_api_doc/)
-- [Billing](https://api.autodl.com/docs/price/)
+Official sources: [Common API](https://www.autodl.com/docs/common_api/), [Container Instance Pro API](https://www.autodl.com/docs/instance_pro_api/), [Elastic Deployment API](https://www.autodl.com/docs/esd_api_doc/), and [billing](https://www.autodl.com/docs/price/).
 
-## Personal or enterprise verified: Pro instances
+### Pro
 
-The public Pro API requires personal real-name or enterprise verification. It covers create, snapshot, status, list, power on, power off, release, image save, and private image list. API creation is pay-as-you-go and currently accepts one to four GPUs with 0–500 GB system-disk expansion. Power-on supports GPU mode. A `start_command` failure does not make instance startup fail and does not automatically stop billing.
+The documented Pro family covers wallet, pay-as-you-go create, list, snapshot, status, power on/off, release, image save, and private images. Creation accepts one to four GPUs and 0–500 GB of system-disk expansion. The public API does not document a general pre-rental Pro market/price catalog, a create-time maximum-price field, an existing-instance resize route, no-card power-on, package purchase, or arbitrary migration.
 
-The public API does not expose a general pre-rental Pro price catalog, ordinary market machine list, package purchase, resize, migration, max-price field, or billing cap. A Pro snapshot exposes raw `payg_price` and `origin_pay_price` fields after allocation, but the current endpoint documentation does not state their unit. The client preserves those values without fabricating a CNY conversion. A personal-account pre-rental comparison therefore uses a fresh console quote, and the price remains unlocked until the operator verifies the allocated instance in the console.
+AutoDL states that `start_command` success does not determine whether a Pro
+instance starts. For a full run, create or power on without the workload
+command, pass the approved plan to runtime preflight, then launch through SSH.
 
-Official documentation describes snapshot/status as GET requests with a JSON body; that remains the client default.
+The current Pro snapshot documentation exposes `payg_price` and `origin_pay_price` without declaring their unit. v0.3 keeps them raw. Obtain a current quote before creation and verify the allocated price before a long run.
 
-## Enterprise: elastic deployment
+Snapshot/status are documented as GET requests with a JSON body. Some observed service versions accepted the same fields only as query parameters. `get_payload_mode="json"` preserves the documented default; `"query"` selects the observed form; `"auto"` retries the query form only after a request-shape failure. It must not reinterpret an authentication or permission failure as a payload-shape problem.
 
-Enterprise-verified elastic deployment supports region/GPU/CUDA/CPU/memory/price filters and a regional stock endpoint. The stock response reports idle and total cards by model. The documentation explicitly warns that two idle cards may be on different hosts.
+### Enterprise Elastic
 
-Elastic `Job`/`Container` workloads can express a maximum accepted price, but the stock response is not a per-machine quote. The v0.2 live planner generates a single-GPU `Container`, uses `price_to` as the conservative modeled hourly rate, and bounds the project budget by documented cash plus voucher balance. Containers are ephemeral; results must reach persistent storage before the command finishes. Do not treat a five-second shutdown hook as a large checkpoint upload window.
+The documented Elastic family covers filtered regional stock, private images, deployments, containers, container events, deployment creation/operation/deletion, and container stop. Stock filters include region, GPU, CUDA, CPU, container RAM, and price. Idle-card counts are single-card availability observations; they neither quote a precise machine price nor prove that several cards share one host.
 
-## Billing and storage
+The v0.3 live planner creates a one-GPU `Container`. Its `price_to` limits the accepted base hourly allocation price; it is not a total-spend cap. `Job` and `ReplicaSet` are documented product types but are not generated by this planner.
 
-Pay-as-you-go GPU billing begins when an instance powers on and ends when it powers off; it is not based on GPU utilization. Time is measured to the second and the minimum charge is ¥0.01. Release deletes the instance, and important results should be retrieved before release. Expansion storage and file storage can have separate billing rules and may continue after GPU power-off. Wallet and Elastic price fields are converted only where the official endpoint documents milli-CNY; Pro snapshot prices stay raw.
+The generated Container uses an embedded launch gate. With
+`launch_policy=product_default`, the catalog must provide `preflight_cmd`, and
+the payload runs `preflight_cmd && cmd` in the foreground.
+
+## Client failure semantics
+
+`AutoDLError` reports `code`, redacted message, `request_id`, HTTP status, category, retryability, suggested action, and attempt count. Categories change the next action:
+
+| Category | Meaning | Action |
+|---|---|---|
+| `auth` | Missing, rejected, invalid, or expired developer credential | Stop the API chain and have a human refresh the credential |
+| `permission` | Account/product/subaccount lacks this capability | Keep other product capabilities usable; do not retry this endpoint as transport |
+| `transient` | Transport failure, 408/429, or retryable 5xx | Retry read-only calls with bounded backoff |
+| `request-shape` | Method/body/query contract mismatch | Check the current endpoint contract; Pro GET may use controlled `auto` mode |
+| `contract` | Unknown business code or changed response envelope | Preserve `request_id`, inspect current official docs, then decide |
+| `configuration` | No usable local credential/configuration | Configure the process or optional OS keyring before executing |
+
+Read-only calls use bounded retries for transient failures. Mutations make one transport attempt, even when a failure looks transient, because the provider may have applied the action before the response was lost. Reconcile list/status first, then preview any follow-up.
+
+`auth status --live` probes capabilities rather than inferring them from a JWT shape. It also names the active credential source; an environment token overrides and may shadow a newly saved keyring token. `resources` keeps failures product-local: an unavailable Elastic list does not erase usable Pro instances.
+
+## Undocumented console compatibility
+
+`console_session.py` implements a separately labelled compatibility contract:
+
+```text
+contract = undocumented_console_compatibility
+default enabled = false
+```
+
+It uses frontend routes observed in the logged-in Pro console:
+
+- Pro list and connection row;
+- hardware snapshot;
+- power on/off;
+- system-disk change preview and apply.
+
+For a stopped Pro instance, the disk command accepts a required free-space target for the root filesystem:
+`pro-disk-expand INSTANCE_UUID --required-free-gib REQUIRED [--current-free-gib CURRENT]`.
+It derives the incremental change from current root free space and does not
+resize `/root/autodl-tmp` or external storage.
+
+These routes require a fresh browser-session `Authorization` and frontend `AppVersion`. They are not presented as official Developer API endpoints, may change with the web application, and are used only after explicit `--pro-control-plane console` or `auto` selection. v0.3 does not implement console create or release because those contracts were not established.
+
+The compatibility credential may be supplied process-locally or stored through the optional OS keyring commands. It is never copied into plans, receipts, exception messages, or public resource observations. A stale browser session or changed AppVersion returns to a human credential refresh; it does not trigger invented header variants or unbounded retries.
+
+## Resource surfaces and secrets
+
+Pro instances and Enterprise Elastic deployments are distinct resource families and can appear on different web-console surfaces. `resources` merges their API-shaped results into a typed local inventory while retaining `kind`, provider ID, and lifecycle capabilities. Pro rows separate `control_plane_family="pro"` from `observed_via`, which records `developer_api` or `console_compatibility`. Ordinary manually selected marketplace inventory is not enumerated by a documented Developer API and is reported as undiscovered rather than silently equated with Pro or Elastic.
+
+Pro snapshots and Elastic container rows can contain SSH passwords or session fields. Public API, CLI, MCP, resource, and receipt results are recursively redacted by default. `remote.py` requests `reveal_secrets=True` only to construct an in-memory SSH connection; its public result and `repr` omit the password.
+
+## Billing and persistence
+
+Pay-as-you-go GPU billing runs from power-on to power-off regardless of utilization, is measured to the second, and has a ¥0.01 minimum charge. `resource-watch --hourly-price-cny` takes a per-GPU hourly price and multiplies it by `--gpu-count`; it is an estimate, not a provider bill. Disk and file-storage charges may continue after GPU power-off. Release/delete is permanent resource cleanup, so it remains separate from stop/power-off and follows checkpoint/result verification.

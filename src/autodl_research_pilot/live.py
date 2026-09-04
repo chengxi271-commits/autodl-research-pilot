@@ -22,6 +22,7 @@ from .config import load_policy, load_project
 from .models import CandidateKind, GpuOffer, SchedulingProfile
 from .redaction import redact_secrets
 from .scheduler import plan as schedule_plan
+from .workload import inspect_workload, network_admission_for_region
 
 
 CatalogSource = str | Path | Mapping[str, Any]
@@ -208,6 +209,7 @@ def _normalise_catalog(document: Mapping[str, Any]) -> dict[str, Any]:
             _pick(elastic_raw, "name", "deployment_name"), "elastic.name"
         )
     for optional in (
+        "preflight_cmd",
         "cmd_before_shutdown",
         "reuse_container_scope",
         "service_6006_port_protocol",
@@ -225,6 +227,8 @@ def _normalise_catalog(document: Mapping[str, Any]) -> dict[str, Any]:
     for index, value in enumerate(profiles_raw, start=1):
         raw = _table(value, f"gpu_profiles[{index}]")
         profile_id = _text(raw.get("profile_id"), f"gpu_profiles[{index}].profile_id")
+        if "@" in profile_id:
+            raise ValueError("gpu profile_id must not contain '@'")
         if profile_id in seen:
             raise ValueError(f"duplicate gpu profile_id: {profile_id}")
         seen.add(profile_id)
@@ -252,6 +256,8 @@ def _normalise_catalog(document: Mapping[str, Any]) -> dict[str, Any]:
 
         regions_value = raw.get("dc_list", raw.get("regions", dc_list))
         regions = _strings(regions_value, f"gpu_profiles[{index}].dc_list")
+        if any("@" in region for region in regions):
+            raise ValueError("gpu profile region identifiers must not contain '@'")
         unknown_regions = [region for region in regions if region not in dc_list]
         if unknown_regions:
             raise ValueError(
@@ -296,6 +302,52 @@ def _normalise_catalog(document: Mapping[str, Any]) -> dict[str, Any]:
                 minimum=0,
             ),
         }
+        overrides_raw = raw.get("region_overrides", {})
+        if not isinstance(overrides_raw, Mapping):
+            raise ValueError(
+                f"gpu_profiles[{index}].region_overrides must be a TOML table"
+            )
+        overrides: dict[str, dict[str, float]] = {}
+        allowed_override_fields = {
+            "performance_factor",
+            "performance_confidence",
+            "price_ceiling_cny",
+            "setup_hours",
+            "transfer_hours",
+            "queue_hours",
+            "fixed_cost",
+        }
+        for region, raw_override in overrides_raw.items():
+            if region not in regions:
+                raise ValueError(
+                    f"gpu profile {profile_id} has an override outside its dc_list: {region}"
+                )
+            override_table = _table(
+                raw_override,
+                f"gpu_profiles[{index}].region_overrides.{region}",
+            )
+            unknown = sorted(set(override_table) - allowed_override_fields)
+            if unknown:
+                raise ValueError(
+                    f"unsupported region override fields for {profile_id}/{region}: "
+                    + ", ".join(unknown)
+                )
+            override: dict[str, float] = {}
+            for field, raw_value in override_table.items():
+                value_number = _number(
+                    raw_value,
+                    f"gpu_profiles[{index}].region_overrides.{region}.{field}",
+                    minimum=0,
+                )
+                if field in {"performance_factor", "price_ceiling_cny"} and value_number <= 0:
+                    raise ValueError(f"region override {field} must be > 0")
+                if field == "performance_confidence" and value_number > 1:
+                    raise ValueError("region override performance_confidence must be <= 1")
+                if field == "price_ceiling_cny" and value_number < price_from_cny:
+                    raise ValueError("region price ceiling is below elastic.price_from_cny")
+                override[field] = value_number
+            overrides[region] = override
+        profile["region_overrides"] = overrides
         if profile["vram_gb"] <= 0:
             raise ValueError("gpu profile vram_gb must be > 0")
         if profile["performance_factor"] <= 0:
@@ -303,6 +355,49 @@ def _normalise_catalog(document: Mapping[str, Any]) -> dict[str, Any]:
         profiles.append(profile)
 
     return {"elastic": elastic, "gpu_profiles": profiles}
+
+
+def _profile_for_region(profile: Mapping[str, Any], region: str) -> dict[str, Any]:
+    """Apply one region's measured timing/price overrides to a GPU profile."""
+
+    result = dict(profile)
+    raw_overrides = profile.get("region_overrides")
+    if isinstance(raw_overrides, Mapping) and isinstance(raw_overrides.get(region), Mapping):
+        result.update(raw_overrides[region])
+    result["dc_list"] = [region]
+    result["price_to"] = _milli_cny(float(result["price_ceiling_cny"]))
+    return result
+
+
+def _candidate_signature(catalog: Mapping[str, Any], key: str) -> tuple[Any, ...]:
+    profile_id, separator, region = key.rpartition("@")
+    if not separator:
+        return (key,)
+    profile = next(
+        (
+            value
+            for value in catalog["gpu_profiles"]
+            if value["profile_id"] == profile_id
+        ),
+        None,
+    )
+    if profile is None:
+        return (key,)
+    effective = _profile_for_region(profile, region)
+    return tuple(
+        effective.get(field)
+        for field in (
+            "gpu_name",
+            "vram_gb",
+            "performance_factor",
+            "performance_confidence",
+            "price_ceiling_cny",
+            "setup_hours",
+            "transfer_hours",
+            "queue_hours",
+            "fixed_cost",
+        )
+    )
 
 
 def load_live_catalog(path: str | Path) -> dict[str, Any]:
@@ -660,7 +755,11 @@ def _elastic_payload(
         "price_from": elastic["price_from"],
         "price_to": profile["price_to"],
         "image_uuid": elastic["image_uuid"],
-        "cmd": elastic["cmd"],
+        "cmd": (
+            f"{elastic['preflight_cmd']} && {elastic['cmd']}"
+            if elastic.get("preflight_cmd")
+            else elastic["cmd"]
+        ),
     }
     for optional in (
         "cmd_before_shutdown",
@@ -720,6 +819,7 @@ def plan_live(
         catalog, observed.get("stock_checks")
     )
     project = load_project(project_path)
+    workload = inspect_workload(project_path)
     policy = load_policy(project_path)
     requested_budget = project.budget
     wallet_capacity = _wallet_capacity_cny(observed.get("wallet"))
@@ -732,41 +832,51 @@ def plan_live(
         project = replace(project, budget=effective_budget)
     profile_by_id = {item["profile_id"]: item for item in catalog["gpu_profiles"]}
     available_by_id = {
-        profile_id: _available_regions(observed, profile_id)
-        for profile_id in profile_by_id
+        profile_id: _available_regions(observed, profile_id) for profile_id in profile_by_id
     }
 
     offers: list[GpuOffer] = []
+    offer_binding: dict[str, tuple[str, str, dict[str, Any]]] = {}
     for profile_id, regions in available_by_id.items():
-        if not regions:
-            continue
-        item = profile_by_id[profile_id]
-        offers.append(
-            GpuOffer(
-                offer_id=f"elastic:{profile_id}",
-                name=f"AutoDL Elastic {item['gpu_name']} ({profile_id})",
-                kind=CandidateKind.RENT,
-                provider="autodl_elastic",
-                gpu_model=item["gpu_name"],
-                vram_gb=item["vram_gb"],
-                available_gpus=1,
-                price_per_gpu_hour=item["price_ceiling_cny"],
-                performance_factor=item["performance_factor"],
-                performance_confidence=item["performance_confidence"],
-                supports_multi_gpu=False,
-                setup_hours=item["setup_hours"],
-                transfer_hours=item["transfer_hours"],
-                queue_hours=item["queue_hours"],
-                fixed_cost=item["fixed_cost"],
-                quote_source="enterprise_elastic_price_ceiling",
-                quote_source_note=(
-                    f"Executable price_to ceiling observed with stock at "
-                    f"{observed.get('observed_at')} in {', '.join(regions)}"
-                ),
-                quote_is_current=True,
-                metadata={"profile_id": profile_id, "regions": regions},
+        base_item = profile_by_id[profile_id]
+        for region in regions:
+            item = _profile_for_region(base_item, region)
+            offer_id = f"elastic:{profile_id}@{region}"
+            transfer_hours = item["transfer_hours"]
+            measured_transfer = network_admission_for_region(
+                workload, region
+            ).get("transfer_hours")
+            if isinstance(measured_transfer, (int, float)) and not isinstance(
+                measured_transfer, bool
+            ):
+                transfer_hours = max(float(transfer_hours), float(measured_transfer))
+            offer_binding[offer_id] = (profile_id, region, item)
+            offers.append(
+                GpuOffer(
+                    offer_id=offer_id,
+                    name=f"AutoDL Elastic {item['gpu_name']} ({profile_id}, {region})",
+                    kind=CandidateKind.RENT,
+                    provider="autodl_elastic",
+                    gpu_model=item["gpu_name"],
+                    vram_gb=item["vram_gb"],
+                    available_gpus=1,
+                    price_per_gpu_hour=item["price_ceiling_cny"],
+                    performance_factor=item["performance_factor"],
+                    performance_confidence=item["performance_confidence"],
+                    supports_multi_gpu=False,
+                    setup_hours=item["setup_hours"],
+                    transfer_hours=transfer_hours,
+                    queue_hours=item["queue_hours"],
+                    fixed_cost=item["fixed_cost"],
+                    quote_source="enterprise_elastic_price_ceiling",
+                    quote_source_note=(
+                        f"Executable price_to ceiling observed with stock at "
+                        f"{observed.get('observed_at')} in {region}"
+                    ),
+                    quote_is_current=True,
+                    metadata={"profile_id": profile_id, "region": region},
+                )
             )
-        )
 
     selected_profile = (
         str(profile)
@@ -801,6 +911,7 @@ def plan_live(
                 "rent_admitted": not missing,
             },
             "live_context": observed,
+            "workload_admission": workload,
             "live_finance": {
                 "wallet_capacity_cny": wallet_capacity,
                 "requested_budget": requested_budget,
@@ -822,12 +933,14 @@ def plan_live(
         "rule": "minimum of project budget and documented cash plus voucher balance",
     }
     result["live_context"] = observed
+    result["workload_admission"] = workload
     selected = result.get("selected")
     if isinstance(selected, dict):
-        profile_id = str(selected["offer_id"]).removeprefix("elastic:")
-        item = profile_by_id[profile_id]
-        regions = available_by_id[profile_id]
-        payload = _elastic_payload(project.name, catalog["elastic"], item, regions)
+        binding = offer_binding.get(str(selected["offer_id"]))
+        if binding is None:
+            raise ValueError("selected Elastic offer is not bound to a profile and region")
+        profile_id, region, item = binding
+        payload = _elastic_payload(project.name, catalog["elastic"], item, [region])
         execution_needs = list(result.get("admission", {}).get("missing") or ())
         deployment_name = catalog["elastic"].get("name")
         if not isinstance(deployment_name, str) or "RUN_ID" in deployment_name:
@@ -859,15 +972,88 @@ def plan_live(
                     execution_needs.append("private_image_not_found")
                 elif image_state == "pending":
                     execution_needs.append("private_image_not_ready")
+        if workload.get("complete") is not True:
+            execution_needs.append("workload_contract")
+        else:
+            elastic_admission = workload.get("elastic")
+            if not isinstance(elastic_admission, Mapping) or elastic_admission.get(
+                "compatible"
+            ) is not True:
+                execution_needs.append("workload_requires_pro_or_other_storage")
+                if isinstance(elastic_admission, Mapping):
+                    execution_needs.extend(
+                        f"elastic:{value}"
+                        for value in elastic_admission.get("blockers", [])
+                    )
+            workload_view = workload.get("workload")
+            runtime_view = (
+                workload_view.get("runtime")
+                if isinstance(workload_view, Mapping)
+                else None
+            )
+            if (
+                isinstance(runtime_view, Mapping)
+                and runtime_view.get("phase") == "full"
+                and network_admission_for_region(workload, region).get("ready")
+                is not True
+            ):
+                execution_needs.append("network_audition_required")
+            if (
+                isinstance(elastic_admission, Mapping)
+                and elastic_admission.get("resolved_launch_policy")
+                == "embedded_preflight"
+                and not catalog["elastic"].get("preflight_cmd")
+            ):
+                execution_needs.append("elastic_preflight_command_missing")
+            storage_view = (
+                workload_view.get("storage")
+                if isinstance(workload_view, Mapping)
+                else None
+            )
+            capacity_view = (
+                workload_view.get("capacity")
+                if isinstance(workload_view, Mapping)
+                else None
+            )
+            persistent_required = (
+                capacity_view.get("persistent_required_gb")
+                if isinstance(capacity_view, Mapping)
+                else 0
+            )
+            prepared_regions = (
+                storage_view.get("prepared_regions")
+                if isinstance(storage_view, Mapping)
+                else []
+            )
+            if (
+                isinstance(persistent_required, (int, float))
+                and persistent_required > 0
+                and region not in prepared_regions
+            ):
+                execution_needs.append("selected_region_storage_not_prepared")
+            if isinstance(capacity_view, Mapping):
+                min_cpu = capacity_view.get("min_cpu_cores")
+                min_ram = capacity_view.get("min_ram_gb")
+                if (
+                    isinstance(min_cpu, int)
+                    and catalog["elastic"]["cpu_num_from"] < min_cpu
+                ):
+                    execution_needs.append("elastic_cpu_floor_below_workload")
+                if (
+                    isinstance(min_ram, (int, float))
+                    and catalog["elastic"]["memory_size_from"] < min_ram
+                ):
+                    execution_needs.append("elastic_memory_floor_below_workload")
         selected["execution_backend"] = "autodl_elastic"
         selected["live_profile_id"] = profile_id
+        selected["live_region"] = region
         selected["autodl_elastic_payload"] = payload
         selected["autodl_elastic_image_source"] = image_source
         selected["execution_ready"] = not execution_needs
         selected["needs_input"] = list(dict.fromkeys(execution_needs))
         selected["why"].append(
-            "Elastic Container payload is bounded to one GPU, observed regions, "
-            "and the catalog price_to ceiling."
+            "Elastic Container payload is bound to one GPU, one observed region, "
+            "and that region's catalog price_to ceiling."
         )
     return result
 
@@ -924,9 +1110,10 @@ def _profile_availability(checks: Any) -> dict[str, bool]:
         if not isinstance(value, Mapping):
             continue
         profile_id = value.get("profile_id")
-        if not isinstance(profile_id, str):
+        region = value.get("region")
+        if not isinstance(profile_id, str) or not isinstance(region, str):
             continue
-        result[profile_id] = result.get(profile_id, False) or value.get("available") is True
+        result[f"{profile_id}@{region}"] = value.get("available") is True
     return result
 
 
@@ -1006,6 +1193,7 @@ def apply_live_plan(client: Any, source: PlanSource, confirm: bool = False) -> d
         frozen_catalog, live_context.get("stock_checks")
     )
     selected_profile_id = selected.get("live_profile_id")
+    selected_region = selected.get("live_region")
     frozen_profile = next(
         (
             value
@@ -1016,16 +1204,17 @@ def apply_live_plan(client: Any, source: PlanSource, confirm: bool = False) -> d
     )
     if frozen_profile is None:
         raise ValueError("selected live profile is absent from the frozen catalog")
-    frozen_regions = [
-        value["region"]
-        for value in original_stock_checks
-        if value["profile_id"] == selected_profile_id and value["available"]
-    ]
+    if (
+        not isinstance(selected_region, str)
+        or selected_region not in frozen_profile["dc_list"]
+    ):
+        raise ValueError("selected live region is absent from the frozen profile")
+    effective_profile = _profile_for_region(frozen_profile, selected_region)
     expected_payload = _elastic_payload(
         _text(project.get("name"), "project.name"),
         frozen_catalog["elastic"],
-        frozen_profile,
-        frozen_regions,
+        effective_profile,
+        [selected_region],
     )
     if payload != expected_payload:
         blockers.append("frozen_catalog_payload_mismatch")
@@ -1045,11 +1234,90 @@ def apply_live_plan(client: Any, source: PlanSource, confirm: bool = False) -> d
         blockers.append("execution_backend")
     if selected.get("execution_ready") is not True:
         blockers.append("execution_ready")
+    workload_admission = document.get("workload_admission")
+    if not isinstance(workload_admission, Mapping) or workload_admission.get(
+        "complete"
+    ) is not True:
+        blockers.append("workload_contract")
+    else:
+        elastic_admission = workload_admission.get("elastic")
+        if not isinstance(elastic_admission, Mapping) or elastic_admission.get(
+            "compatible"
+        ) is not True:
+            blockers.append("workload_requires_pro_or_other_storage")
+        workload_view = workload_admission.get("workload")
+        runtime_view = (
+            workload_view.get("runtime")
+            if isinstance(workload_view, Mapping)
+            else None
+        )
+        if (
+            isinstance(runtime_view, Mapping)
+            and runtime_view.get("phase") == "full"
+            and network_admission_for_region(
+                workload_admission, str(selected_region)
+            ).get("ready")
+            is not True
+        ):
+            blockers.append("network_audition_required")
+        if (
+            isinstance(elastic_admission, Mapping)
+            and elastic_admission.get("resolved_launch_policy")
+            == "embedded_preflight"
+            and not frozen_catalog["elastic"].get("preflight_cmd")
+        ):
+            blockers.append("elastic_preflight_command_missing")
+        capacity_view = (
+            workload_view.get("capacity")
+            if isinstance(workload_view, Mapping)
+            else None
+        )
+        storage_view = (
+            workload_view.get("storage")
+            if isinstance(workload_view, Mapping)
+            else None
+        )
+        persistent_required = (
+            capacity_view.get("persistent_required_gb")
+            if isinstance(capacity_view, Mapping)
+            else 0
+        )
+        prepared_regions = (
+            storage_view.get("prepared_regions")
+            if isinstance(storage_view, Mapping)
+            else []
+        )
+        if (
+            isinstance(persistent_required, (int, float))
+            and persistent_required > 0
+            and selected_region not in prepared_regions
+        ):
+            blockers.append("selected_region_storage_not_prepared")
+        if isinstance(capacity_view, Mapping):
+            min_cpu = capacity_view.get("min_cpu_cores")
+            min_ram = capacity_view.get("min_ram_gb")
+            if (
+                isinstance(min_cpu, int)
+                and frozen_catalog["elastic"]["cpu_num_from"] < min_cpu
+            ):
+                blockers.append("elastic_cpu_floor_below_workload")
+            if (
+                isinstance(min_ram, (int, float))
+                and frozen_catalog["elastic"]["memory_size_from"] < min_ram
+            ):
+                blockers.append("elastic_memory_floor_below_workload")
     admission = document.get("admission")
     if not isinstance(admission, Mapping) or admission.get("rent_admitted") is not True:
         blockers.append("rental_admission_not_proven")
     if selected.get("gpu_count") != 1:
         blockers.append("selected_gpu_count_mismatch")
+    if not any(
+        value["profile_id"] == selected_profile_id
+        and value["region"] == selected_region
+        and value["available"]
+        for value in original_stock_checks
+    ):
+        blockers.append("selected_region_was_not_available")
     selected_gpu = selected.get("gpu_model")
     payload_gpu = template.get("gpu_name_set")
     if (
@@ -1197,15 +1465,23 @@ def apply_live_plan(client: Any, source: PlanSource, confirm: bool = False) -> d
 
     original_availability = _profile_availability(original_stock_checks)
     current_availability = _profile_availability(stock_checks)
-    if any(
-        current and not original_availability.get(profile_id, False)
-        for profile_id, current in current_availability.items()
-    ):
+    original_signatures = {
+        _candidate_signature(frozen_catalog, key)
+        for key, available in original_availability.items()
+        if available
+    }
+    newly_material_candidates = [
+        key
+        for key, current in current_availability.items()
+        if current
+        and not original_availability.get(key, False)
+        and _candidate_signature(frozen_catalog, key) not in original_signatures
+    ]
+    if newly_material_candidates:
         blockers.append("live_inventory_changed_replan_required")
-    selected_regions = set(template["dc_list"])
     if not any(
         item.get("profile_id") == selected_profile_id
-        and item.get("region") in selected_regions
+        and item.get("region") == selected_region
         and item.get("available") is True
         for item in stock_checks
     ):
@@ -1233,7 +1509,71 @@ def apply_live_plan(client: Any, source: PlanSource, confirm: bool = False) -> d
         }
 
     create = _method(client, "enterprise_create_deployment")
-    result = create(payload, confirm=True)
+    try:
+        result = create(payload, confirm=True)
+    except AutoDLError as exc:
+        if exc.category not in {"transient", "contract"}:
+            raise
+        try:
+            reconciliation_items, _ = _all_pages(
+                lambda *, page_index, page_size: _method(
+                    client, "enterprise_list_deployments"
+                )(
+                    page_index=page_index,
+                    page_size=page_size,
+                    name=str(payload["name"]),
+                ),
+                10,
+            )
+        except Exception as reconcile_error:
+            return {
+                "action": "create_elastic_deployment",
+                "confirmed": True,
+                "executed": False,
+                "outcome_unknown": True,
+                "reason": "the create response was ambiguous and deployment reconciliation failed",
+                "error": exc.as_dict(),
+                "reconciliation_error": (
+                    reconcile_error.as_dict()
+                    if isinstance(reconcile_error, AutoDLError)
+                    else {
+                        "type": type(reconcile_error).__name__,
+                        "message": str(reconcile_error),
+                    }
+                ),
+                "verification": verification,
+                "request_preview": request_preview,
+                "selected": dict(selected),
+            }
+        active_matches = [
+            item
+            for item in reconciliation_items
+            if isinstance(item, Mapping)
+            and item.get("name") == payload["name"]
+            and str(item.get("status", "")).casefold() != "stopped"
+        ]
+        if len(active_matches) == 1:
+            item = active_matches[0]
+            result = {
+                "recovered_after_ambiguous_create": True,
+                "deployment_uuid": item.get("deployment_uuid", item.get("uuid")),
+                "name": item.get("name"),
+                "status": item.get("status"),
+                "original_error": exc.as_dict(),
+            }
+        else:
+            return {
+                "action": "create_elastic_deployment",
+                "confirmed": True,
+                "executed": False,
+                "outcome_unknown": True,
+                "reason": "the create response was ambiguous; no unique active deployment was found, so the request was not resent",
+                "matching_count": len(active_matches),
+                "error": exc.as_dict(),
+                "verification": verification,
+                "request_preview": request_preview,
+                "selected": dict(selected),
+            }
     return {
         "action": "create_elastic_deployment",
         "confirmed": True,

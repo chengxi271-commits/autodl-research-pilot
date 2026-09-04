@@ -11,6 +11,14 @@ from mcp.client.stdio import stdio_client
 
 EXPECTED = {
     "plan",
+    "auth_status",
+    "inspect_workload",
+    "calibrate_audition",
+    "portfolio_plan",
+    "list_resources",
+    "inspect_resource",
+    "watch_resource",
+    "preflight_run",
     "discover",
     "live_plan",
     "wallet",
@@ -29,7 +37,10 @@ EXPECTED = {
     "power_off",
     "release",
     "save_image",
+    "expand_pro_disk",
+    "expand_pro_disk",
     "stop_deployment",
+    "stop_container",
     "delete_deployment",
 }
 

@@ -1,9 +1,9 @@
 interface:
   display_name: "AutoDL Research Pilot"
-  short_description: "Plan live, price-bounded AutoDL research runs"
+  short_description: "Plan and observe task-aware AutoDL research runs"
   icon_small: "./assets/icon.svg"
   icon_large: "./assets/logo.svg"
   brand_color: "#0F766E"
-  default_prompt: "Use $autodl-research-pilot to inspect live AutoDL Elastic stock, choose a GPU for this workload, and show the deployment preview before asking me to approve it."
+  default_prompt: "Use $autodl-research-pilot to inspect this workload's GPU, disk, network, and persistence needs; diagnose AutoDL capabilities; choose Pro or Elastic; then show the complete preview before asking me to approve it."
 policy:
   allow_implicit_invocation: true

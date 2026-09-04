@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autodl-research-pilot"
-version = "0.2.0"
-description = "API-first, human-approved AutoDL GPU scheduling for Codex research workflows."
+version = "0.3.0"
+description = "Task-aware AutoDL scheduling, observation, and recovery for Codex research workflows."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -24,10 +24,14 @@ dependencies = []
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.26,<2"]
+auth = ["keyring>=25,<26"]
+remote = ["paramiko>=3.4,<5"]
+full = ["mcp>=1.26,<2", "keyring>=25,<26", "paramiko>=3.4,<5"]
 
 [project.scripts]
 autodl-pilot = "autodl_research_pilot.cli:main"
 autodl-pilot-mcp = "autodl_research_pilot.mcp_server:main"
+autodl-resumable-http = "autodl_research_pilot.resumable_http:main"
 
 [project.urls]
 Homepage = "https://github.com/chengxi271-commits/autodl-research-pilot"

@@ -58,6 +58,15 @@ def offer(offer_id: str, **overrides: object) -> GpuOffer:
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_minimum_gpu_count_excludes_smaller_allocations(self) -> None:
+        decision = plan(
+            project(min_gpus=2, max_gpus=2),
+            [offer("two-card", available_gpus=2)],
+        )
+        self.assertEqual(
+            [item["gpu_count"] for item in decision["feasible_candidates"]], [2]
+        )
+
     def test_expensive_hourly_gpu_can_be_cheaper_in_total(self) -> None:
         slow = offer("slow-cheap", price_per_gpu_hour=1.0, performance_factor=1.0)
         fast = offer("fast-premium", price_per_gpu_hour=4.0, performance_factor=8.0)

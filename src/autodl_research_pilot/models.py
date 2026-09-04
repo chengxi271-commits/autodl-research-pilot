@@ -82,6 +82,7 @@ class ProjectConfig:
     name: str
     reference_runtime_hours: float
     min_vram_gb: float
+    min_gpus: int = 1
     max_gpus: int = 1
     scaling_efficiency: float = 0.85
     prediction_confidence: float = 0.7
@@ -120,6 +121,8 @@ class ProjectConfig:
             raise ValueError("project.min_vram_gb must be > 0")
         if self.max_gpus < 1:
             raise ValueError("project.max_gpus must be >= 1")
+        if self.min_gpus < 1 or self.min_gpus > self.max_gpus:
+            raise ValueError("project.min_gpus must be in [1, max_gpus]")
         if not 0 < self.scaling_efficiency <= 1:
             raise ValueError("project.scaling_efficiency must be in (0, 1]")
         if not 0 <= self.prediction_confidence <= 1:

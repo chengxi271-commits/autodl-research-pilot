@@ -25,6 +25,7 @@ dc_list = ["westDC2", "westDC3"]
 image_uuid = "image-live"
 image_source = "private"
 cmd = "python train.py"
+preflight_cmd = "bash /root/autodl-fs/live-unit-test/preflight.sh"
 cuda_v_from = 118
 cuda_v_to = 128
 cpu_num_from = 4
@@ -73,6 +74,38 @@ smoke_passed = true
 data_ready = true
 environment_ready = true
 checkpoint_ready = true
+
+[project.runtime]
+mode = "batch"
+phase = "full"
+launch_policy = "embedded_preflight"
+requires_jupyter = false
+requires_restart = false
+
+[project.capacity]
+system_required_gb = 15
+local_hot_required_gb = 20
+cache_required_gb = 5
+persistent_required_gb = 5
+headroom_gb = 5
+workspace_expected_inodes = 1000
+persistent_expected_inodes = 500
+min_cpu_cores = 4
+min_ram_gb = 16
+ram_working_set_gb = 12
+min_gpu_count = 1
+
+[project.storage]
+workspace = "/root/autodl-tmp/live-unit-test"
+cache = "/root/autodl-tmp/cache"
+persistent_output = "/root/autodl-fs/live-unit-test"
+prepared_regions = ["westDC2", "westDC3"]
+file_storage_ready = true
+
+[project.network]
+download_gb = 0
+sources = []
+cache_ready = true
 """
 
 
@@ -274,6 +307,7 @@ class LiveTests(unittest.TestCase):
 
         selected = decision["selected"]
         self.assertEqual(selected["live_profile_id"], "fast")
+        self.assertEqual(selected["live_region"], "westDC2")
         self.assertEqual(selected["execution_backend"], "autodl_elastic")
         self.assertEqual(selected["hourly_price_per_gpu"], 3.5)
         self.assertTrue(selected["execution_ready"])
@@ -281,15 +315,121 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(payload["deployment_type"], "Container")
         self.assertEqual(payload["name"], "elastic-research-run")
         template = payload["container_template"]
-        self.assertEqual(template["dc_list"], ["westDC2", "westDC3"])
+        self.assertEqual(template["dc_list"], ["westDC2"])
         self.assertEqual(template["gpu_name_set"], ["RTX 4090"])
         self.assertEqual(template["gpu_num"], 1)
         self.assertEqual(template["price_from"], 100)
         self.assertEqual(template["price_to"], 3500)
         self.assertEqual(template["image_uuid"], "image-live")
-        self.assertEqual(template["cmd"], "python train.py")
+        self.assertEqual(
+            template["cmd"],
+            "bash /root/autodl-fs/live-unit-test/preflight.sh && python train.py",
+        )
         self.assertEqual(template["cpu_num_from"], 4)
         self.assertEqual(template["memory_size_to"], 64)
+
+    def test_regions_are_separate_candidates_with_region_specific_transfer(self) -> None:
+        catalog = Path(self.temp.name) / "regional.toml"
+        catalog.write_text(
+            CATALOG
+            + """
+
+[gpu_profiles.region_overrides.westDC2]
+transfer_hours = 8
+
+[gpu_profiles.region_overrides.westDC3]
+transfer_hours = 0.05
+""",
+            encoding="utf-8",
+        )
+        decision = plan_live(FakeClient(), self.project_path, catalog, profile="time")
+
+        self.assertEqual(decision["selected"]["live_region"], "westDC3")
+        self.assertEqual(
+            decision["selected"]["autodl_elastic_payload"]["container_template"]["dc_list"],
+            ["westDC3"],
+        )
+
+    def test_unprepared_selected_region_is_not_execution_ready(self) -> None:
+        project = Path(self.temp.name) / "one-region-project.toml"
+        project.write_text(
+            PROJECT.replace(
+                'prepared_regions = ["westDC2", "westDC3"]',
+                'prepared_regions = ["westDC2"]',
+            ),
+            encoding="utf-8",
+        )
+        catalog = Path(self.temp.name) / "regional.toml"
+        catalog.write_text(
+            CATALOG
+            + """
+
+[gpu_profiles.region_overrides.westDC2]
+transfer_hours = 8
+
+[gpu_profiles.region_overrides.westDC3]
+transfer_hours = 0.05
+""",
+            encoding="utf-8",
+        )
+        decision = plan_live(FakeClient(), project, catalog, profile="time")
+
+        self.assertEqual(decision["selected"]["live_region"], "westDC3")
+        self.assertFalse(decision["selected"]["execution_ready"])
+        self.assertIn(
+            "selected_region_storage_not_prepared",
+            decision["selected"]["needs_input"],
+        )
+
+    def test_missing_workload_contract_blocks_confirmed_elastic_creation(self) -> None:
+        project = Path(self.temp.name) / "legacy-project.toml"
+        project.write_text(PROJECT.split("\n[project.runtime]", 1)[0], encoding="utf-8")
+        client = FakeClient()
+        decision = plan_live(client, project, self.catalog_path, profile="time")
+
+        self.assertFalse(decision["selected"]["execution_ready"])
+        self.assertIn("workload_contract", decision["selected"]["needs_input"])
+        result = apply_live_plan(client, decision, confirm=True)
+        self.assertFalse(result["executed"])
+        self.assertIn("workload_contract", result["blockers"])
+
+    def test_elastic_cpu_and_memory_floors_must_cover_workload(self) -> None:
+        project = Path(self.temp.name) / "large-host-project.toml"
+        project.write_text(
+            PROJECT.replace("min_cpu_cores = 4", "min_cpu_cores = 8").replace(
+                "min_ram_gb = 16", "min_ram_gb = 32"
+            ),
+            encoding="utf-8",
+        )
+        decision = plan_live(FakeClient(), project, self.catalog_path, profile="time")
+
+        self.assertFalse(decision["selected"]["execution_ready"])
+        self.assertIn(
+            "elastic_cpu_floor_below_workload", decision["selected"]["needs_input"]
+        )
+        self.assertIn(
+            "elastic_memory_floor_below_workload", decision["selected"]["needs_input"]
+        )
+
+    def test_full_elastic_run_needs_regional_network_audition(self) -> None:
+        project = Path(self.temp.name) / "network-project.toml"
+        unmeasured = PROJECT.replace(
+            "download_gb = 0\nsources = []\ncache_ready = true",
+            'download_gb = 10\nsources = ["huggingface"]\n'
+            'primary_download_source = "huggingface"\ncache_ready = false',
+        )
+        project.write_text(unmeasured, encoding="utf-8")
+        full = plan_live(FakeClient(), project, self.catalog_path, profile="time")
+        self.assertIn("network_audition_required", full["selected"]["needs_input"])
+
+        project.write_text(
+            unmeasured.replace('phase = "full"', 'phase = "audition"'),
+            encoding="utf-8",
+        )
+        audition = plan_live(FakeClient(), project, self.catalog_path, profile="time")
+        self.assertNotIn(
+            "network_audition_required", audition["selected"]["needs_input"]
+        )
 
     def test_private_image_must_be_visible_and_ready(self) -> None:
         client = FakeClient()
@@ -402,6 +542,41 @@ class LiveTests(unittest.TestCase):
         self.assertIn("active_deployment_with_same_name", second["blockers"])
         self.assertEqual(len(client.create_calls), 1)
 
+    def test_ambiguous_create_is_reconciled_by_unique_name_without_resend(self) -> None:
+        client = FakeClient()
+        decision = plan_live(client, self.project_path, self.catalog_path, profile="time")
+
+        def ambiguous(payload, *, confirm=False):
+            client.create_calls.append((copy.deepcopy(dict(payload)), confirm))
+            client.active_deployment_names.append(str(payload["name"]))
+            raise AutoDLError(
+                code="TransportError", msg="connection reset", category="transient"
+            )
+
+        client.enterprise_create_deployment = ambiguous
+        result = apply_live_plan(client, decision, confirm=True)
+
+        self.assertTrue(result["executed"])
+        self.assertTrue(result["result"]["recovered_after_ambiguous_create"])
+        self.assertEqual(len(client.create_calls), 1)
+
+    def test_ambiguous_create_without_reconciled_resource_is_not_resent(self) -> None:
+        client = FakeClient()
+        decision = plan_live(client, self.project_path, self.catalog_path, profile="time")
+
+        def ambiguous(payload, *, confirm=False):
+            client.create_calls.append((copy.deepcopy(dict(payload)), confirm))
+            raise AutoDLError(
+                code="TransportError", msg="connection reset", category="transient"
+            )
+
+        client.enterprise_create_deployment = ambiguous
+        result = apply_live_plan(client, decision, confirm=True)
+
+        self.assertFalse(result["executed"])
+        self.assertTrue(result["outcome_unknown"])
+        self.assertEqual(len(client.create_calls), 1)
+
     def test_confirm_requires_replan_when_another_profile_becomes_available(self) -> None:
         client = FakeClient()
         client.stock = {
@@ -416,6 +591,19 @@ class LiveTests(unittest.TestCase):
         self.assertFalse(result["executed"])
         self.assertIn("live_inventory_changed_replan_required", result["blockers"])
         self.assertEqual(client.create_calls, [])
+
+    def test_equivalent_region_becoming_available_does_not_force_replan(self) -> None:
+        client = FakeClient()
+        client.stock = {("westDC2", "RTX 4090"): 1}
+        decision = plan_live(client, self.project_path, self.catalog_path, profile="time")
+        client.stock[("westDC3", "RTX 4090")] = 1
+
+        result = apply_live_plan(client, decision, confirm=True)
+
+        self.assertTrue(result["executed"])
+        self.assertNotIn(
+            "live_inventory_changed_replan_required", result.get("blockers", [])
+        )
 
     def test_confirm_ignores_a_losing_profile_becoming_unavailable(self) -> None:
         client = FakeClient()

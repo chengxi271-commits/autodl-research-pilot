@@ -14,6 +14,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from .autodl_api import AutoDLError
+from .workload import inspect_workload, network_admission_for_region
+
 
 JSONMapping = Mapping[str, Any]
 REQUIRED_CREATE_FIELDS = (
@@ -117,6 +120,21 @@ def resolve_create_payload(
         "image_uuid": first("image_uuid"),
         "cuda_v_from": first("cuda_v_from"),
     }
+    workload_admission = plan_document.get("workload_admission")
+    if not isinstance(workload_admission, Mapping):
+        candidate_admission = inspect_workload(plan_document)
+        if candidate_admission.get("complete") is True:
+            workload_admission = candidate_admission
+    if (
+        assembled["expand_system_disk_by_gb"] is None
+        and isinstance(workload_admission, Mapping)
+        and workload_admission.get("complete") is True
+    ):
+        pro_admission = workload_admission.get("pro")
+        if isinstance(pro_admission, Mapping):
+            derived_expansion = pro_admission.get("expand_system_disk_by_gb")
+            if derived_expansion is not None:
+                assembled["expand_system_disk_by_gb"] = derived_expansion
     for key in ("data_center_list", "instance_name", "start_command"):
         value = first(key)
         if value is not None:
@@ -176,11 +194,147 @@ def approval_context(plan_document: JSONMapping, payload: JSONMapping) -> dict[s
             "quote_source": selected.get("quote_source"),
         },
         "execution": {
+            "instance_name": payload.get("instance_name"),
             "start_command": payload.get("start_command"),
             "mode": "start_command" if payload.get("start_command") else "manual_after_create",
             "stop_policy": project.get("stop_policy"),
         },
+        "workload_admission": plan_document.get("workload_admission"),
     }
+
+
+def _page_items(value: Any) -> tuple[list[Any], int]:
+    view = value.get("data") if isinstance(value, Mapping) and isinstance(value.get("data"), Mapping) else value
+    if isinstance(view, list):
+        return list(view), 1
+    if not isinstance(view, Mapping):
+        return [], 1
+    items = next(
+        (list(view[key]) for key in ("list", "items", "records") if isinstance(view.get(key), list)),
+        [],
+    )
+    maximum = view.get("max_page")
+    return items, maximum if isinstance(maximum, int) and maximum >= 1 else 1
+
+
+def _pro_instances_with_name(client: Any, name: str) -> list[Mapping[str, Any]]:
+    method = getattr(client, "pro_list_instances", None) or getattr(client, "list_instances")
+    found: list[Mapping[str, Any]] = []
+    page = 1
+    while True:
+        value = method(page_index=page, page_size=100)
+        items, maximum = _page_items(value)
+        found.extend(
+            item
+            for item in items
+            if isinstance(item, Mapping)
+            and item.get("name", item.get("instance_name")) == name
+        )
+        if page >= maximum:
+            return found
+        page += 1
+        if page > 100:
+            raise ValueError("AutoDL Pro pagination exceeded 100 pages")
+
+
+def attach_workload_admission(
+    plan_document: dict[str, Any], workload_admission: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Attach task admission and resolve a Pro disk expansion before review."""
+
+    plan_document["workload_admission"] = dict(workload_admission)
+    selected = plan_document.get("selected")
+    if not isinstance(selected, dict):
+        return plan_document
+    if selected.get("kind") != "rent" or str(selected.get("provider", "")).lower() != "autodl":
+        return plan_document
+    needs = list(selected.get("needs_input") or ())
+    if workload_admission.get("complete") is not True:
+        needs.append("workload_contract")
+    else:
+        pro = workload_admission.get("pro")
+        if not isinstance(pro, Mapping) or pro.get("compatible") is not True:
+            needs.append("workload_exceeds_pro_capacity")
+        else:
+            payload = resolve_create_payload(plan_document)
+            if payload is not None:
+                selected["autodl_create_payload"] = payload
+                needs = [
+                    value
+                    for value in needs
+                    if value != "expand_system_disk_by_gb"
+                    or payload.get("expand_system_disk_by_gb") is None
+                ]
+    payload = selected.get("autodl_create_payload")
+    if workload_admission.get("complete") is True and isinstance(payload, Mapping):
+        workload = workload_admission.get("workload")
+        runtime = workload.get("runtime") if isinstance(workload, Mapping) else None
+        storage = workload.get("storage") if isinstance(workload, Mapping) else None
+        capacity = workload.get("capacity") if isinstance(workload, Mapping) else None
+        regions = payload.get("data_center_list")
+        regions = regions if isinstance(regions, list) else []
+        if (
+            isinstance(runtime, Mapping)
+            and runtime.get("phase") == "full"
+            and any(
+                network_admission_for_region(workload_admission, str(region)).get(
+                    "ready"
+                )
+                is not True
+                for region in regions
+            )
+        ):
+            needs.append("network_audition_required")
+        if (
+            isinstance(workload_admission.get("pro"), Mapping)
+            and workload_admission["pro"].get("resolved_launch_policy")
+            == "manual_after_preflight"
+            and payload.get("start_command")
+        ):
+            needs.append("pro_start_command_before_preflight")
+        if (
+            isinstance(capacity, Mapping)
+            and isinstance(payload.get("req_gpu_amount"), int)
+            and payload["req_gpu_amount"] < capacity.get("min_gpu_count", 1)
+        ):
+            needs.append("gpu_count_below_workload")
+        if (
+            isinstance(capacity, Mapping)
+            and capacity.get("persistent_required_gb", 0) > 0
+            and isinstance(storage, Mapping)
+            and storage.get("file_storage_ready") is True
+            and str(storage.get("persistent_output", "")).startswith(
+                "/root/autodl-fs"
+            )
+            and not set(regions).issubset(set(storage.get("prepared_regions", [])))
+        ):
+            needs.append("pro_region_storage_not_prepared")
+    instance_name = payload.get("instance_name") if isinstance(payload, Mapping) else None
+    if not isinstance(instance_name, str) or not instance_name.strip() or "RUN_ID" in instance_name:
+        needs.append("unique_instance_name")
+    selected["needs_input"] = list(dict.fromkeys(needs))
+    why = [
+        value
+        for value in selected.get("why", [])
+        if not str(value).startswith("Planning result only; confirmed AutoDL creation still needs:")
+        and str(value) != "AutoDL create payload is complete and ready for human review."
+    ]
+    if selected["needs_input"]:
+        why.append(
+            "Planning result only; confirmed AutoDL creation still needs: "
+            + ", ".join(selected["needs_input"])
+        )
+    else:
+        why.append("AutoDL create payload and workload admission are ready for human review.")
+    selected["why"] = why
+    admission = plan_document.get("admission")
+    selected["execution_ready"] = (
+        plan_document.get("status") == "selected"
+        and isinstance(admission, Mapping)
+        and admission.get("rent_admitted") is True
+        and not selected["needs_input"]
+    )
+    return plan_document
 
 
 def validate_create_payload(payload: JSONMapping) -> None:
@@ -300,8 +454,79 @@ def apply_plan(
         blockers.append("current_quote_confirmation")
     if not project.get("stop_policy"):
         blockers.append("stop_policy")
+    instance_name = payload.get("instance_name")
+    if not isinstance(instance_name, str) or not instance_name.strip() or "RUN_ID" in instance_name:
+        blockers.append("unique_instance_name")
     if not payload.get("data_center_list"):
         blockers.append("data_center_list")
+    workload_admission = document.get("workload_admission")
+    if not isinstance(workload_admission, Mapping):
+        workload_admission = inspect_workload(document)
+    if workload_admission.get("complete") is not True:
+        blockers.append("workload_contract")
+    else:
+        pro_admission = workload_admission.get("pro")
+        if not isinstance(pro_admission, Mapping) or pro_admission.get("compatible") is not True:
+            blockers.append("workload_exceeds_pro_capacity")
+        elif isinstance(pro_admission.get("expand_system_disk_by_gb"), int):
+            if payload.get("expand_system_disk_by_gb", -1) < pro_admission["expand_system_disk_by_gb"]:
+                blockers.append("system_disk_expansion_below_requirement")
+        workload_view = workload_admission.get("workload")
+        runtime_view = (
+            workload_view.get("runtime")
+            if isinstance(workload_view, Mapping)
+            else None
+        )
+        storage_view = (
+            workload_view.get("storage")
+            if isinstance(workload_view, Mapping)
+            else None
+        )
+        capacity_view = (
+            workload_view.get("capacity")
+            if isinstance(workload_view, Mapping)
+            else None
+        )
+        regions = payload.get("data_center_list")
+        regions = regions if isinstance(regions, list) else []
+        if (
+            isinstance(runtime_view, Mapping)
+            and runtime_view.get("phase") == "full"
+            and any(
+                network_admission_for_region(workload_admission, str(region)).get(
+                    "ready"
+                )
+                is not True
+                for region in regions
+            )
+        ):
+            blockers.append("network_audition_required")
+        if (
+            isinstance(pro_admission, Mapping)
+            and pro_admission.get("resolved_launch_policy")
+            == "manual_after_preflight"
+            and payload.get("start_command")
+        ):
+            blockers.append("pro_start_command_before_preflight")
+        if (
+            isinstance(capacity_view, Mapping)
+            and isinstance(payload.get("req_gpu_amount"), int)
+            and payload["req_gpu_amount"] < capacity_view.get("min_gpu_count", 1)
+        ):
+            blockers.append("gpu_count_below_workload")
+        if (
+            isinstance(capacity_view, Mapping)
+            and capacity_view.get("persistent_required_gb", 0) > 0
+            and isinstance(storage_view, Mapping)
+            and storage_view.get("file_storage_ready") is True
+            and str(storage_view.get("persistent_output", "")).startswith(
+                "/root/autodl-fs"
+            )
+            and not set(regions).issubset(
+                set(storage_view.get("prepared_regions", []))
+            )
+        ):
+            blockers.append("pro_region_storage_not_prepared")
     if selected.get("execution_ready") is False:
         unresolved = set(selected.get("needs_input") or ())
         resolved_names = set(payload)
@@ -375,7 +600,80 @@ def apply_plan(
     create = getattr(client, "create_instance", None) or getattr(
         client, "pro_create_instance"
     )
-    result = create(payload, confirm=confirm)
+    if confirm:
+        try:
+            existing = _pro_instances_with_name(client, str(instance_name))
+        except Exception as exc:
+            return {
+                "action": "create_instance",
+                "confirmed": False,
+                "executed": False,
+                "reason": "could not reconcile the unique Pro instance name before creation",
+                "blockers": ["pro_instance_list_unavailable"],
+                "error": exc.as_dict() if isinstance(exc, AutoDLError) else {"type": type(exc).__name__, "message": str(exc)},
+                "create_payload": payload,
+                "selected": selected,
+                "approval_context": context,
+            }
+        if existing:
+            return {
+                "action": "create_instance",
+                "confirmed": False,
+                "executed": False,
+                "reason": "an AutoDL Pro instance already uses the approved unique name",
+                "blockers": ["active_instance_with_same_name"],
+                "matching_instances": [
+                    {key: item.get(key) for key in ("uuid", "name", "status", "created_at")}
+                    for item in existing
+                ],
+                "create_payload": payload,
+                "selected": selected,
+                "approval_context": context,
+            }
+    try:
+        result = create(payload, confirm=confirm)
+    except AutoDLError as exc:
+        if not confirm or exc.category not in {"transient", "contract"}:
+            raise
+        try:
+            reconciled = _pro_instances_with_name(client, str(instance_name))
+        except Exception as reconcile_error:
+            return {
+                "action": "create_instance",
+                "confirmed": True,
+                "executed": False,
+                "outcome_unknown": True,
+                "reason": "the create response was ambiguous and Pro list reconciliation failed",
+                "error": exc.as_dict(),
+                "reconciliation_error": (
+                    reconcile_error.as_dict()
+                    if isinstance(reconcile_error, AutoDLError)
+                    else {"type": type(reconcile_error).__name__, "message": str(reconcile_error)}
+                ),
+                "selected": selected,
+                "approval_context": context,
+            }
+        if len(reconciled) == 1:
+            result = {
+                "recovered_after_ambiguous_create": True,
+                "instance": {
+                    key: reconciled[0].get(key)
+                    for key in ("uuid", "name", "status", "created_at")
+                },
+                "original_error": exc.as_dict(),
+            }
+        else:
+            return {
+                "action": "create_instance",
+                "confirmed": True,
+                "executed": False,
+                "outcome_unknown": True,
+                "reason": "the create response was ambiguous; no unique created instance was found, so the request was not resent",
+                "error": exc.as_dict(),
+                "matching_count": len(reconciled),
+                "selected": selected,
+                "approval_context": context,
+            }
     return {
         "action": "create_instance",
         "confirmed": bool(confirm),
@@ -391,6 +689,7 @@ __all__ = [
     "REQUIRED_CREATE_FIELDS",
     "apply_plan",
     "approval_context",
+    "attach_workload_admission",
     "load_payload",
     "load_plan",
     "resolve_create_payload",

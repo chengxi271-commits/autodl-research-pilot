@@ -242,6 +242,7 @@ def _project_dict(project: ProjectConfig) -> dict[str, Any]:
         "min_vram_gb": project.min_vram_gb,
         "vram_mode": project.vram_mode,
         "max_gpus": project.max_gpus,
+        "min_gpus": project.min_gpus,
         "scaling_efficiency": project.scaling_efficiency,
         "prediction_confidence": project.prediction_confidence,
         "budget": project.budget,
@@ -359,7 +360,7 @@ def plan(
     missing_gates = [gate for gate in required_gates if project.admission.get(gate) is not True]
 
     for offer in offers_tuple:
-        for gpu_count in range(1, project.max_gpus + 1):
+        for gpu_count in range(project.min_gpus, project.max_gpus + 1):
             estimate = _estimate(project, offer, gpu_count, policy)
             reasons = _hard_reasons(project, offer, gpu_count, estimate, policy)
             if reasons:
@@ -482,7 +483,7 @@ def plan(
             f"{policy.currency} {selected_estimate.cost:.2f} total."
         ),
         (
-            f"Price provenance: {selected_estimate.quote_source} — "
+            f"Price provenance: {selected_estimate.quote_source}; "
             f"{selected_estimate.quote_source_note}."
         ),
     ]

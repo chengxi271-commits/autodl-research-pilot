@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import inspect
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -13,16 +15,100 @@ from unittest.mock import Mock, patch
 
 from autodl_research_pilot import cli
 from autodl_research_pilot import mcp_server
+from autodl_research_pilot.autodl_api import AutoDLError
 from autodl_research_pilot.plans import apply_plan, resolve_create_payload
+from autodl_research_pilot.workload import inspect_workload
 
 
 class CliTests(unittest.TestCase):
+    @patch("autodl_research_pilot.cli.apply_workload_runtime_gate")
+    @patch("autodl_research_pilot.cli.inspect_resource")
+    @patch("autodl_research_pilot.cli._client")
+    def test_runtime_preflight_probes_all_sources_with_explicit_override(
+        self, client_factory, inspect_resource, apply_gate
+    ):
+        inspect_resource.return_value = {"runtime": {"blockers": []}}
+        project = Path(__file__).resolve().parents[1] / "examples" / "elastic.project.toml"
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(
+                [
+                    "runtime-preflight",
+                    "elastic",
+                    "deployment-1",
+                    "--container-uuid",
+                    "container-1",
+                    "--project",
+                    str(project),
+                    "--network",
+                    "--network-source-url",
+                    "pypi=https://files.example.test/pip.whl",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        kwargs = inspect_resource.call_args.kwargs
+        self.assertEqual(
+            kwargs["network_probe_urls"],
+            {
+                "huggingface": "https://huggingface.co/robots.txt",
+                "pypi": "https://files.example.test/pip.whl",
+            },
+        )
+        self.assertEqual(
+            kwargs["required_network_sources"], ("huggingface", "pypi")
+        )
+        apply_gate.assert_called_once()
+
+    @patch("autodl_research_pilot.cli.inspect_resource")
+    def test_runtime_preflight_rejects_mismatched_plan_before_remote_access(
+        self, inspect_resource
+    ):
+        project = Path(__file__).resolve().parents[1] / "examples" / "elastic.project.toml"
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Path(directory) / "wrong-plan.json"
+            plan.write_text(
+                json.dumps(
+                    {
+                        "status": "selected",
+                        "workload_admission": {
+                            "workload": {"runtime": {"mode": "interactive"}}
+                        },
+                        "selected": {
+                            "kind": "rent",
+                            "provider": "autodl_elastic",
+                            "execution_backend": "autodl_elastic",
+                            "execution_ready": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                exit_code = cli.main(
+                    [
+                        "runtime-preflight",
+                        "elastic",
+                        "deployment-1",
+                        "--project",
+                        str(project),
+                        "--plan",
+                        str(plan),
+                    ]
+                )
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("workload contract", stderr.getvalue())
+        inspect_resource.assert_not_called()
+
+    @patch("autodl_research_pilot.cli.inspect_workload")
     @patch("autodl_research_pilot.cli.schedule_plan")
     @patch("autodl_research_pilot.cli.load_offers")
     @patch("autodl_research_pilot.cli.load_policy")
     @patch("autodl_research_pilot.cli.load_project")
     def test_plan_prints_stable_json(
-        self, load_project, load_policy, load_offers, schedule_plan
+        self, load_project, load_policy, load_offers, schedule_plan, inspect_workload
     ):
         load_project.return_value = object()
         load_policy.return_value = object()
@@ -31,6 +117,7 @@ class CliTests(unittest.TestCase):
             "status": "selected",
             "selected": {"offer_id": "fast", "cost": 12.5},
         }
+        inspect_workload.return_value = {"complete": False, "missing_fields": ["x"]}
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             exit_code = cli.main(
@@ -161,6 +248,40 @@ performance_confidence = 1
         self.assertTrue(json.loads(stdout.getvalue())["preview"])
 
     @patch("autodl_research_pilot.cli.AutoDLClient")
+    @patch("autodl_research_pilot.cli.apply_live_plan")
+    def test_confirmed_create_writes_non_secret_receipt(self, apply_live, client_type):
+        apply_live.return_value = {
+            "executed": True,
+            "result": {"deployment_uuid": "dep-1", "root_password": "secret"},
+            "selected": {
+                "gpu_model": "GPU",
+                "gpu_count": 1,
+                "live_region": "westDC2",
+                "autodl_elastic_payload": {"name": "run-1"},
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "receipt.json"
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                exit_code = cli.main(
+                    [
+                        "apply-live-plan",
+                        "--plan",
+                        "plan.json",
+                        "--receipt",
+                        str(receipt),
+                        "--confirm",
+                    ]
+                )
+            saved = receipt.read_text(encoding="utf-8")
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn('"provider_id": "dep-1"', saved)
+        self.assertNotIn("secret", saved)
+        self.assertEqual(json.loads(stdout.getvalue())["receipt_path"], str(receipt))
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
     def test_power_off_is_preview_by_default(self, client_type):
         client = client_type.return_value
         client.power_off.return_value = {
@@ -255,6 +376,80 @@ performance_confidence = 1
         self.assertTrue(json.loads(stdout.getvalue())["result"]["preview"])
 
     @patch("autodl_research_pilot.cli.AutoDLClient")
+    def test_container_stop_is_preview_by_default(self, client_type):
+        client_type.return_value.enterprise_stop_container.return_value = {
+            "preview": True
+        }
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(["container-stop", "container-1", "--no-cache"])
+
+        self.assertEqual(exit_code, 0)
+        client_type.return_value.enterprise_stop_container.assert_called_once_with(
+            "container-1",
+            decrease_one_replica_num=None,
+            no_cache=True,
+            cmd_before_shutdown=None,
+            confirm=False,
+        )
+        self.assertTrue(json.loads(stdout.getvalue())["result"]["preview"])
+
+    @patch("autodl_research_pilot.cli.store_keyring_token")
+    @patch("autodl_research_pilot.cli.getpass.getpass", return_value="SECRET_TOKEN")
+    def test_auth_login_uses_hidden_input_and_never_renders_secret(self, getpass_call, store):
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(["auth", "login"])
+
+        self.assertEqual(exit_code, 0)
+        store.assert_called_once_with("SECRET_TOKEN")
+        getpass_call.assert_called_once()
+        self.assertNotIn("SECRET_TOKEN", stdout.getvalue())
+
+    @patch("autodl_research_pilot.cli.store_keyring_token")
+    @patch("autodl_research_pilot.cli.getpass.getpass", return_value="NEW_SECRET_TOKEN")
+    def test_auth_login_reports_when_environment_shadows_saved_token(self, _getpass, _store):
+        stdout = io.StringIO()
+        with patch.dict(os.environ, {"AUTODL_TOKEN": "STALE_SECRET_TOKEN"}, clear=False):
+            with redirect_stdout(stdout):
+                exit_code = cli.main(["auth", "login"])
+
+        self.assertEqual(exit_code, 0)
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result["active_source"], "environment")
+        self.assertIn("unset AUTODL_TOKEN", result["next_action"])
+        self.assertNotIn("STALE_SECRET_TOKEN", stdout.getvalue())
+        self.assertNotIn("NEW_SECRET_TOKEN", stdout.getvalue())
+
+    @patch(
+        "autodl_research_pilot.cli._keyring_status",
+        side_effect=((True, True), (True, False), (True, False)),
+    )
+    def test_auth_status_names_environment_as_active_source(self, _keyring_status):
+        stdout = io.StringIO()
+        with patch.dict(os.environ, {"AUTODL_TOKEN": "SECRET_TOKEN"}, clear=False):
+            with redirect_stdout(stdout):
+                exit_code = cli.main(["auth", "status"])
+
+        self.assertEqual(exit_code, 0)
+        developer = json.loads(stdout.getvalue())["developer"]
+        self.assertEqual(developer["active_source"], "environment")
+        self.assertTrue(developer["keyring_shadowed_by_environment"])
+        self.assertNotIn("SECRET_TOKEN", stdout.getvalue())
+
+    @patch("autodl_research_pilot.cli.list_resources")
+    @patch("autodl_research_pilot.cli.AutoDLClient")
+    def test_resources_command_uses_unified_inventory(self, client_type, list_call):
+        list_call.return_value = {"resources": [], "counts": {}}
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(["resources"])
+
+        self.assertEqual(exit_code, 0)
+        list_call.assert_called_once_with(client_type.return_value)
+        self.assertEqual(json.loads(stdout.getvalue())["resources"], [])
+
+    @patch("autodl_research_pilot.cli.AutoDLClient")
     def test_image_save_is_preview_by_default(self, client_type):
         client_type.return_value.save_image.return_value = {"preview": True}
         stdout = io.StringIO()
@@ -268,6 +463,42 @@ performance_confidence = 1
             "instance-1", "research-env", confirm=False
         )
         self.assertTrue(json.loads(stdout.getvalue())["result"]["preview"])
+
+    @patch("autodl_research_pilot.cli._client")
+    def test_pro_disk_expand_previews_price_and_mutation(self, client_factory):
+        client = client_factory.return_value
+        client.pro_instance_snapshot.return_value = {
+            "usage_info": {
+                "root_fs_used_size": 20 * 1024**3,
+                "root_fs_total_size": 30 * 1024**3,
+            }
+        }
+        client.pro_system_disk_expand_preview.return_value = {"price": 12}
+        client.pro_system_disk_expand.return_value = {"preview": True}
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = cli.main(
+                [
+                    "--pro-control-plane",
+                    "auto",
+                    "pro-disk-expand",
+                    "pro-1",
+                    "--required-free-gib",
+                    "100",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        client.pro_system_disk_expand_preview.assert_called_once_with(
+            "pro-1", change_size_gib=90
+        )
+        client.pro_system_disk_expand.assert_called_once_with(
+            "pro-1", change_size_gib=90, confirm=False
+        )
+        self.assertEqual(
+            json.loads(stdout.getvalue())["contract"],
+            "undocumented_console_compatibility",
+        )
 
     @patch("autodl_research_pilot.cli.AutoDLClient")
     def test_client_error_is_stable_json_on_stderr(self, client_type):
@@ -285,6 +516,24 @@ performance_confidence = 1
             },
         )
 
+    @patch("autodl_research_pilot.cli.AutoDLClient")
+    def test_api_error_json_keeps_actionable_category(self, client_type):
+        client_type.return_value.wallet_balance.side_effect = AutoDLError(
+            code="AuthorizeFailed",
+            msg="authorization rejected",
+            request_id="request-1",
+            category="auth",
+        )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            exit_code = cli.main(["api", "wallet"])
+
+        self.assertEqual(exit_code, 1)
+        error = json.loads(stderr.getvalue())["error"]
+        self.assertEqual(error["category"], "auth")
+        self.assertFalse(error["retryable"])
+        self.assertIn("replace", error["suggested_action"].lower())
+
     def test_usage_error_is_json(self):
         stderr = io.StringIO()
         with redirect_stderr(stderr):
@@ -297,6 +546,86 @@ performance_confidence = 1
 
 
 class PlanApplicationTests(unittest.TestCase):
+    def test_pro_confirm_blocks_unmeasured_network_early_start_and_unprepared_region(self):
+        workload = inspect_workload(
+            {
+                "project": {
+                    "reference_runtime_hours": 10,
+                    "min_vram_gb": 24,
+                    "max_gpus": 1,
+                    "runtime": {
+                        "mode": "interactive",
+                        "phase": "full",
+                        "launch_policy": "product_default",
+                        "requires_jupyter": True,
+                        "requires_restart": True,
+                    },
+                    "capacity": {
+                        "system_required_gb": 10,
+                        "local_hot_required_gb": 5,
+                        "cache_required_gb": 2,
+                        "persistent_required_gb": 1,
+                        "headroom_gb": 5,
+                        "workspace_expected_inodes": 100,
+                        "persistent_expected_inodes": 10,
+                        "min_cpu_cores": 4,
+                        "min_ram_gb": 16,
+                        "ram_working_set_gb": 8,
+                        "min_gpu_count": 1,
+                    },
+                    "storage": {
+                        "workspace": "/root/work",
+                        "cache": "/root/autodl-tmp/cache",
+                        "persistent_output": "/root/autodl-fs/results",
+                        "prepared_regions": ["westDC3"],
+                        "file_storage_ready": True,
+                    },
+                    "network": {
+                        "download_gb": 10,
+                        "sources": ["huggingface"],
+                        "primary_download_source": "huggingface",
+                        "cache_ready": False,
+                    },
+                }
+            }
+        )
+        document = {
+            "status": "selected",
+            "admission": {"rent_admitted": True},
+            "project": {"stop_policy": "power_off_after_results"},
+            "workload_admission": workload,
+            "selected": {
+                "kind": "rent",
+                "provider": "autodl",
+                "quote_is_current": True,
+                "execution_ready": True,
+                "autodl_create_payload": {
+                    "req_gpu_amount": 1,
+                    "expand_system_disk_by_gb": workload["pro"]["expand_system_disk_by_gb"],
+                    "gpu_spec_uuid": "spec",
+                    "image_uuid": "image",
+                    "cuda_v_from": 118,
+                    "data_center_list": ["westDC2"],
+                    "instance_name": "unique-run",
+                    "start_command": "python train.py",
+                },
+            },
+        }
+        result = apply_plan(Mock(), document, confirm=True)
+        self.assertEqual(
+            set(result["blockers"])
+            & {
+                "network_audition_required",
+                "pro_start_command_before_preflight",
+                "pro_region_storage_not_prepared",
+            },
+            {
+                "network_audition_required",
+                "pro_start_command_before_preflight",
+                "pro_region_storage_not_prepared",
+            },
+        )
+
     def test_rental_without_create_parameters_requests_human_input(self):
         client = Mock()
         result = apply_plan(
@@ -340,13 +669,38 @@ class PlanApplicationTests(unittest.TestCase):
             },
         )
 
+    def test_workload_capacity_derives_missing_pro_system_disk_expansion(self):
+        document = {
+            "selected": {
+                "kind": "rent",
+                "gpu_count": 1,
+                "gpu_spec_uuid": "spec-1",
+            },
+            "project": {
+                "image_uuid": "image-1",
+                "cuda_v_from": 118,
+                "data_center_list": ["dc-a"],
+            },
+            "workload_admission": {
+                "complete": True,
+                "pro": {"compatible": True, "expand_system_disk_by_gb": 25},
+            },
+        }
+
+        self.assertEqual(resolve_create_payload(document)["expand_system_disk_by_gb"], 25)
+
     def test_apply_plan_passes_confirm_through(self):
         client = Mock()
         client.create_instance.return_value = {"uuid": "created"}
+        client.pro_list_instances.return_value = {"list": [], "max_page": 1}
         document = {
             "status": "selected",
             "admission": {"rent_admitted": True},
             "project": {"stop_policy": "manual_power_off_after_results"},
+            "workload_admission": {
+                "complete": True,
+                "pro": {"compatible": True, "expand_system_disk_by_gb": 20},
+            },
             "selected": {
                 "kind": "rent",
                 "provider": "autodl",
@@ -360,6 +714,7 @@ class PlanApplicationTests(unittest.TestCase):
                     "image_uuid": "image-1",
                     "cuda_v_from": 118,
                     "data_center_list": ["dc-a"],
+                    "instance_name": "unit-run-1",
                 },
             },
         }
@@ -374,10 +729,60 @@ class PlanApplicationTests(unittest.TestCase):
                 "image_uuid": "image-1",
                 "cuda_v_from": 118,
                 "data_center_list": ["dc-a"],
+                "instance_name": "unit-run-1",
             },
             confirm=True,
         )
         self.assertTrue(result["executed"])
+
+    def test_pro_ambiguous_create_reconciles_without_resending(self):
+        client = Mock()
+        client.pro_list_instances.side_effect = [
+            {"list": [], "max_page": 1},
+            {
+                "list": [
+                    {
+                        "uuid": "pro-created",
+                        "name": "unit-run-ambiguous",
+                        "status": "running",
+                    }
+                ],
+                "max_page": 1,
+            },
+        ]
+        client.create_instance.side_effect = AutoDLError(
+            code="InvalidResponse", msg="non-JSON success response", category="contract"
+        )
+        document = {
+            "status": "selected",
+            "admission": {"rent_admitted": True},
+            "project": {"stop_policy": "manual_power_off_after_results"},
+            "workload_admission": {
+                "complete": True,
+                "pro": {"compatible": True, "expand_system_disk_by_gb": 25},
+            },
+            "selected": {
+                "kind": "rent",
+                "provider": "autodl",
+                "quote_is_current": True,
+                "execution_ready": True,
+                "autodl_create_payload": {
+                    "req_gpu_amount": 1,
+                    "expand_system_disk_by_gb": 25,
+                    "gpu_spec_uuid": "spec-1",
+                    "image_uuid": "image-1",
+                    "cuda_v_from": 118,
+                    "data_center_list": ["dc-a"],
+                    "instance_name": "unit-run-ambiguous",
+                },
+            },
+        }
+
+        result = apply_plan(client, document, confirm=True)
+
+        self.assertTrue(result["executed"])
+        self.assertTrue(result["result"]["recovered_after_ambiguous_create"])
+        self.assertEqual(client.create_instance.call_count, 1)
 
     def test_create_payload_cannot_override_selected_gpu_contract(self):
         client = Mock()
@@ -689,13 +1094,36 @@ class McpAdapterTests(unittest.TestCase):
                 "power_off",
                 "release",
                 "save_image",
+                "expand_pro_disk",
+                "expand_pro_disk",
                 "stop_deployment",
                 "delete_deployment",
+                "auth_status",
+                "inspect_workload",
+                "calibrate_audition",
+                "portfolio_plan",
+                "list_resources",
+                "inspect_resource",
+                "watch_resource",
+                "preflight_run",
+                "stop_container",
             },
         )
         result = server.tools["power_off"]("instance-4")
         client.power_off.assert_called_once_with("instance-4", confirm=False)
         self.assertTrue(result["preview"])
+        server.tools["snapshot"]("instance-4")
+        client.instance_snapshot.assert_called_once_with(
+            "instance-4", reveal_secrets=False
+        )
+        with self.assertRaises(TypeError):
+            server.tools["snapshot"]("instance-4", reveal_secrets=True)
+        self.assertIs(
+            inspect.signature(server.tools["preflight_run"]).parameters[
+                "network"
+            ].default,
+            False,
+        )
 
 
 if __name__ == "__main__":

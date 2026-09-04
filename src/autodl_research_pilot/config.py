@@ -63,6 +63,7 @@ def load_project(source: ConfigSource) -> ProjectConfig:
     top_admission = document.get("admission", document.get("gates", {}))
     admission = _mapping(raw.get("admission", top_admission), "project.admission")
     custom = _mapping(raw.get("custom_weights", {}), "project.custom_weights")
+    capacity = _mapping(raw.get("capacity", {}), "project.capacity")
     data_centers = _pick(raw, "data_center_list", "data_centers", default=())
     if isinstance(data_centers, str):
         data_centers = (data_centers,)
@@ -73,6 +74,7 @@ def load_project(source: ConfigSource) -> ProjectConfig:
             _required(raw, "reference_runtime_hours", "estimated_runtime_hours", "runtime_hours")
         ),
         min_vram_gb=float(_required(raw, "min_vram_gb", "vram_gb", "required_vram_gb")),
+        min_gpus=int(_pick(raw, "min_gpus", default=capacity.get("min_gpu_count", 1))),
         max_gpus=int(_pick(raw, "max_gpus", default=1)),
         scaling_efficiency=float(_pick(raw, "scaling_efficiency", default=0.85)),
         prediction_confidence=float(_pick(raw, "prediction_confidence", "confidence", default=0.7)),

@@ -8,6 +8,7 @@ dc_list = ["westDC2"]
 image_uuid = "IMAGE_UUID"
 image_source = "private" # use "public" for a UUID copied from the API appendix
 cmd = "bash /root/autodl-fs/paper-ablation/run.sh"
+preflight_cmd = "bash /root/autodl-fs/paper-ablation/preflight.sh"
 cuda_v_from = 118
 cuda_v_to = 128
 cpu_num_from = 8
@@ -18,6 +19,8 @@ price_from_cny = 0.1
 reuse_container = false
 page_size = 10
 setup_hours = 0.25
+# This is a floor; live-plan also uses the workload's measured conservative
+# transfer time when it is larger.
 transfer_hours = 0.25
 
 # These are workload profiles, not generic GPU rankings. Replace the factors

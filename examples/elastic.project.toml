@@ -17,6 +17,43 @@ data_ready = true
 environment_ready = true
 checkpoint_ready = true
 
+# Required before a paid v0.3 run.  Measure these values from the actual model,
+# data, environment, caches, checkpoints, and unpacking strategy.
+[project.runtime]
+mode = "batch"
+phase = "full"
+launch_policy = "product_default"
+requires_jupyter = false
+requires_restart = false
+
+[project.capacity]
+system_required_gb = 15
+local_hot_required_gb = 30
+cache_required_gb = 8
+persistent_required_gb = 10
+headroom_gb = 8
+workspace_expected_inodes = 20000
+persistent_expected_inodes = 5000
+min_cpu_cores = 8
+min_ram_gb = 32
+ram_working_set_gb = 24
+min_gpu_count = 1
+
+[project.storage]
+workspace = "/root/autodl-tmp/paper-ablation"
+cache = "/root/autodl-tmp/cache"
+persistent_output = "/root/autodl-fs/paper-ablation"
+prepared_regions = ["westDC2"]
+file_storage_ready = true
+
+[project.network]
+download_gb = 12
+sources = ["huggingface", "pypi"]
+primary_download_source = "huggingface"
+cache_ready = false
+# Replace this example observation with a short probe on the selected region.
+observed_mbps = 80
+
 [policy]
 conservative_base_multiplier = 1.10
 low_confidence_max_multiplier = 1.50

@@ -1,7 +1,7 @@
 {
   "name": "autodl-research-pilot",
-  "version": "0.2.0",
-  "description": "API-first, human-in-the-loop AutoDL GPU scheduling and lifecycle controls for Codex research workflows.",
+  "version": "0.3.0",
+  "description": "Task-aware AutoDL scheduling, unified resource observation, and recovery for Codex research workflows.",
   "author": {
     "name": "Isidore Chan",
     "url": "https://github.com/chengxi271-commits"
@@ -21,8 +21,8 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "AutoDL Research Pilot",
-    "shortDescription": "Plan live, price-bounded AutoDL research runs",
-    "longDescription": "Discover live AutoDL Elastic stock through the official API, compare supported GPUs using workload evidence and total run cost, then preview and operate the approved deployment through MCP tools.",
+    "shortDescription": "Plan and observe task-aware AutoDL research runs",
+    "longDescription": "Inspect workload capacity and network needs, diagnose AutoDL control-plane capabilities, choose Pro or Elastic compute, then preview, observe, and recover the approved research run through MCP tools.",
     "developerName": "Isidore Chan",
     "category": "Developer Tools",
     "capabilities": [
@@ -35,7 +35,8 @@
     "defaultPrompt": [
       "读取 AutoDL Elastic 当前库存，给出是否租卡和 GPU 选择",
       "按平衡模式规划这次训练，展示有价格上限的部署预览",
-      "查看 AutoDL 余额、部署和容器，不修改任何资源"
+      "查看 AutoDL 余额、部署和容器，不修改任何资源",
+      "检查当前任务所需磁盘、网络和持久化，再决定使用 Pro 还是 Elastic"
     ],
     "composerIcon": "./assets/icon.svg",
     "logo": "./assets/logo.svg",
